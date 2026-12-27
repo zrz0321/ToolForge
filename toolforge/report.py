@@ -113,11 +113,27 @@ def curve(title, history, series):
 
 def training(metrics):
     history = metrics["history"]
+    stats = metrics.get("train", {})
+    perf = metrics.get("performance")
+    summary = []
+    if "train_samples_per_second" in stats:
+        summary.append(f"吞吐量 {float(stats['train_samples_per_second']):.2f} 条/秒")
+    if "train_runtime" in stats:
+        summary.append(f"总耗时 {float(stats['train_runtime']):.1f} 秒")
+    if perf:
+        summary.extend([
+            escape(perf["gpu"]),
+            f"每次更新 {int(perf['micro_batch_size'])} × {int(perf['gradient_accumulation_steps'])} "
+            f"= {int(perf['effective_batch_size'])} 条",
+            f"PyTorch 峰值分配 {float(perf['peak_allocated_gib']):.2f} GiB",
+            f"峰值预留 {float(perf['peak_reserved_gib']):.2f} GiB",
+        ])
+    overview = f'<section><h2>训练性能</h2>{" · ".join(summary)}</section>' if summary else ""
     loss = curve("交叉熵损失", history, [("loss", "训练", BLUE), ("eval_loss", "验证", ORANGE)])
     lr = curve("学习率", history, [("learning_rate", "学习率", GREEN)])
     if not loss and not lr:
-        return "<p>日志中没有可绘制的损失或学习率记录。</p>"
-    return "<p>仅展示已记录的数值。将鼠标停在数据点上可查看步数和数值。</p>" + loss + lr
+        return overview + "<p>日志中没有可绘制的损失或学习率记录。</p>"
+    return overview + "<p>仅展示已记录的数值。将鼠标停在数据点上可查看步数和数值。</p>" + loss + lr
 
 
 def write_report(path):

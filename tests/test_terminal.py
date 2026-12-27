@@ -44,9 +44,10 @@ class TerminalTests(unittest.TestCase):
             common.finish_run(path)
 
         output = io.StringIO()
-        argv = ["experiment", "run", "--name", "demo", "--smoke", "--config", "toy.yaml"]
+        argv = ["experiment", "run", "--name", "demo", "--smoke", "--config", "toy.yaml",
+                "--micro-batch-size", "2"]
         with patch.object(sys, "argv", argv), patch.object(experiment, "load_config", return_value={
-            "sft": {"mode": "lora"},
+            "sft": {"mode": "lora", "train_batch_size": 1, "gradient_accumulation_steps": 16},
         }), patch.object(subprocess, "run", side_effect=stage), redirect_stdout(output):
             experiment.main()
         self.assertEqual([(cmd, name) for cmd, name, _ in calls], [
@@ -58,8 +59,11 @@ class TerminalTests(unittest.TestCase):
             self.assertIn("toy.yaml", args)
             self.assertTrue((self.drive / "runs" / name / "_SUCCESS").is_file())
         self.assertIn("--smoke", calls[1][2])
+        train_args = calls[1][2]
+        self.assertEqual(train_args[train_args.index("--micro-batch-size") + 1], "2")
         for index in (0, 2):
             args = calls[index][2]
+            self.assertNotIn("--micro-batch-size", args)
             self.assertEqual(args[args.index("--limit") + 1], "2")
         self.assertIn(self.runs / "demo-smoke-base", calls[2][2])
         self.assertIn(self.runs / "demo-smoke-lora/export", calls[2][2])
@@ -68,7 +72,8 @@ class TerminalTests(unittest.TestCase):
     def test_preflight_and_stage_failure_stop_pipeline(self):
         argv = ["experiment", "run", "--name", "demo", "--mode", "full"]
         failure = subprocess.CalledProcessError(3, "evaluate")
-        with patch.object(sys, "argv", argv), patch.object(subprocess, "run", side_effect=failure) as run:
+        with patch.object(sys, "argv", argv), patch.object(experiment, "load_config", return_value={"sft": {}}), \
+                patch.object(subprocess, "run", side_effect=failure) as run:
             with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
                 experiment.main()
             self.assertEqual(error.exception.code, 3)

@@ -27,6 +27,7 @@ sft:
   train_batch_size: 1
   eval_batch_size: 1
   gradient_accumulation_steps: 16
+  group_by_length: true  # Only used when the training micro-batch has multiple examples
   learning_rate:
     lora: 0.0002
     full: 0.00002

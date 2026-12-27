@@ -6,12 +6,21 @@ import sys
 from datetime import datetime, timezone
 
 from .common import ROOT, check_new_run, load_config, read_json, sync_run
+from .train import batch_settings
 
 
 def run_experiment(args):
-    mode = args.mode or load_config(args.config)["sft"]["mode"]
+    settings = load_config(args.config)["sft"]
+    mode = args.mode or settings["mode"]
     if mode not in {"lora", "full"}:
         raise ValueError("Expected lora or full")
+    train_options = ["--mode", mode]
+    if args.micro_batch_size is not None:
+        # Reject an invalid batch before starting the expensive baseline.
+        batch_settings(settings, args.micro_batch_size, args.smoke)
+        train_options.extend(["--micro-batch-size", str(args.micro_batch_size)])
+    if args.smoke:
+        train_options.append("--smoke")
     group = args.name or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     if args.smoke:
         group += "-smoke"
@@ -21,7 +30,7 @@ def run_experiment(args):
     limit = ["--limit", "2"] if args.smoke else []
     stages = [
         ("evaluate", base, limit),
-        ("train", trained, ["--mode", mode] + (["--smoke"] if args.smoke else [])),
+        ("train", trained, train_options),
         ("evaluate", after, ["--model", trained / "export", "--baseline", base, *limit]),
     ]
     for index, (module, path, options) in enumerate(stages, start=1):
@@ -45,6 +54,7 @@ def main():
     run = commands.add_parser("run", description=__doc__)
     run.add_argument("--name", help="Experiment prefix (default: UTC timestamp)")
     run.add_argument("--mode", choices=["lora", "full"], help="Override sft.mode in YAML")
+    run.add_argument("--micro-batch-size", type=int, help="Override SFT micro-batch size and rebalance accumulation")
     run.add_argument("--config", default=ROOT / "configs/experiment.yaml", help="YAML configuration")
     run.add_argument("--smoke", action="store_true", help="Two rows per split, two optimizer steps")
     sync = commands.add_parser("sync", description="Retry saving a completed local stage to Drive.")

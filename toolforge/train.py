@@ -1,9 +1,39 @@
 """Warm-up SFT with TRL's completion-only token cross-entropy."""
 
+import heapq
+from itertools import islice
+
 from .common import MODEL, finish_run, load_config, load_split, new_run, parser, start_wandb, write_json
 from .progress import Progress
 from .protocol import sft_features
 from .report import save_report
+
+
+def batch_settings(settings, micro_batch_size=None, smoke=False):
+    """Resolve a single-GPU batch override without changing the optimizer batch."""
+    original = settings["train_batch_size"]
+    accumulation = settings["gradient_accumulation_steps"]
+    size = original if micro_batch_size is None else micro_batch_size
+    if any(type(n) is not int or n < 1 for n in (original, accumulation, size)):
+        raise ValueError("Batch size and gradient accumulation must be positive integers")
+    effective = original * accumulation
+    if effective % size:
+        raise ValueError(f"--micro-batch-size must divide the configured effective batch ({effective})")
+    return {
+        "train_batch_size": size,
+        "gradient_accumulation_steps": 1 if smoke else effective // size,
+        "group_by_length": size > 1 and settings.get("group_by_length", False),
+    }
+
+
+def smoke_records(records, batch_size):
+    """Exercise long padded batches when trying increased parallelism."""
+    if batch_size == 1:
+        return list(islice(records, 4))
+    longest = heapq.nlargest(2 * batch_size, records, key=lambda r: len(r["input_ids"]))
+    if len(longest) < 2 * batch_size:
+        raise ValueError("The smoke test requires two complete micro-batches of training data")
+    return longest
 
 
 def training_progress(validation_batches):
@@ -60,7 +90,8 @@ def main():
     cli = parser(__doc__)
     cli.add_argument("--name", required=True)
     cli.add_argument("--mode", choices=["lora", "full"], help="Override YAML training mode")
-    cli.add_argument("--smoke", action="store_true", help="Two optimizer steps, four validation rows")
+    cli.add_argument("--micro-batch-size", type=int, help="Training examples per GPU pass, keeping the effective batch fixed")
+    cli.add_argument("--smoke", action="store_true", help="Two updates without accumulation, using long samples for larger batches")
     args = cli.parse_args()
     config = load_config(args.config)
     settings = config["sft"]
@@ -68,6 +99,12 @@ def main():
     settings["smoke"] = args.smoke
     if mode not in ("lora", "full"):
         cli.error("Expected lora or full")
+    try:
+        settings.update(batch_settings(settings, args.micro_batch_size, args.smoke))
+    except ValueError as error:
+        cli.error(str(error))
+    micro = settings["train_batch_size"]
+    accumulation = settings["gradient_accumulation_steps"]
 
     import torch
     from datasets import Dataset
@@ -85,16 +122,21 @@ def main():
 
     def features(split):
         rows = load_split(split, config)
-        if args.smoke:
-            rows = rows[:4]
-        records = [sft_features(row, tokenizer) for row in rows]
+        encoded = (sft_features(row, tokenizer) for row in rows)
+        size = micro if split == "sft_train" else 1
+        records = smoke_records(encoded, size) if args.smoke else list(encoded)
         if any(len(r["input_ids"]) > settings["max_length"] for r in records):
             raise ValueError("Overlength example. Rebuild the splits with the current template.")
+        if args.smoke and size > 1:
+            print(f"Smoke test: {len(records)} longest training examples, "
+                  f"up to {len(records[0]['input_ids'])} tokens", flush=True)
         return Dataset.from_list(records)
 
     train, validation = features("sft_train"), features("validation")
     path = new_run(args.name, config)
     print(f"Training {mode} in {path} ({len(train)} train, {len(validation)} validation)", flush=True)
+    print(f"{torch.cuda.get_device_name()}: {micro} examples x {accumulation} accumulation steps "
+          f"= {micro * accumulation} examples/update, group_by_length={settings['group_by_length']}", flush=True)
     # Full SFT uses fp32 master weights with AMP. LoRA freezes the lower-precision base.
     dtype = torch.bfloat16 if bf16 else torch.float16
     model = AutoModelForCausalLM.from_pretrained(
@@ -118,9 +160,9 @@ def main():
         dataset_kwargs={"skip_prepare_dataset": True}, packing=False,
         learning_rate=float(settings["learning_rate"][mode]), warmup_ratio=settings["warmup_ratio"],
         num_train_epochs=settings["epochs"], max_steps=2 if args.smoke else -1,
-        per_device_train_batch_size=settings["train_batch_size"],
+        per_device_train_batch_size=micro, group_by_length=settings["group_by_length"],
         per_device_eval_batch_size=settings["eval_batch_size"],
-        gradient_accumulation_steps=1 if args.smoke else settings["gradient_accumulation_steps"],
+        gradient_accumulation_steps=accumulation,
         gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
         bf16=bf16, fp16=not bf16,
         logging_steps=1 if args.smoke else settings["logging_steps"], disable_tqdm=True,
@@ -143,13 +185,29 @@ def main():
         if actual != expected + [-100] * (len(actual) - len(expected)):
             raise RuntimeError("SFT labels do not match the completion mask")
 
+    torch.cuda.reset_peak_memory_stats()
     result = trainer.train()
+    performance = {
+        "gpu": torch.cuda.get_device_name(),
+        "peak_allocated_gib": torch.cuda.max_memory_allocated() / 2**30,
+        "peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
+        "micro_batch_size": micro,
+        "gradient_accumulation_steps": accumulation,
+        "effective_batch_size": micro * accumulation,
+    }
+    if "train_samples_per_second" in result.metrics:
+        print(f"Throughput {result.metrics['train_samples_per_second']:.2f} samples/s", flush=True)
+    print(f"PyTorch peak allocated {performance['peak_allocated_gib']:.2f} GiB, "
+          f"peak reserved {performance['peak_reserved_gib']:.2f} GiB", flush=True)
     trainer.model.config.use_cache = True
     export = path / "export"
     trainer.save_model(str(export))
     tokenizer.save_pretrained(export)
-    write_json(path / "metrics.json", {"train": result.metrics, "history": trainer.state.log_history})
+    write_json(path / "metrics.json", {
+        "train": result.metrics, "history": trainer.state.log_history, "performance": performance,
+    })
     if run:
+        run.summary.update(performance)
         run.finish()
     print(f"{mode} export: {export}")
     save_report(path)

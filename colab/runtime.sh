@@ -10,10 +10,11 @@ Usage: ./colab/runtime.sh COMMAND [OPTIONS]
   pack                     Parallel gzip to Drive (TOOLFORGE_PACK_THREADS defaults to nproc)
   restore                  Stream, verify and extract from Drive in one pass
   check                    Check the restored environment and run tests
-  run [--smoke] [--name PREFIX] [--mode lora|full] [--config FILE]
+  run [--smoke] [--name PREFIX] [--mode lora|full] [--micro-batch-size N] [--config FILE]
                            Baseline, SFT and comparison, auto-saving each stage
   evaluate --name NAME     Evaluate the base model or an export and save to Drive
-  train --name NAME        Train and save to Drive
+  train --name NAME [--micro-batch-size N]
+                           Train and save to Drive, keeping the effective batch fixed
   report NAME              Render an offline HTML report for a saved stage
   sync NAME                Retry a completed stage's Drive copy
   python ...               Invoke the managed Python interpreter offline

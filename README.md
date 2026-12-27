@@ -65,6 +65,27 @@ cd /content/ToolForge
 
 省略 `--name` 会使用 UTC 时间戳，`--smoke` 会给前缀追加 `-smoke`。省略 `--mode` 使用 YAML 的 `sft.mode`，指定 `--mode full` 可进行全参数训练。不同实验使用不同前缀，避免覆盖旧结果。可用 `--config configs/experiment.yaml` 选择配置文件。
 
+### 在单卡 L4 上调整 LoRA 批大小
+
+建议等当前训练完成后再试，避免两个训练进程争用显存。只需要同步代码，无需重建环境或数据集。下面两条命令分别对长样本做显存试跑、启动正式训练。
+
+```bash
+./colab/runtime.sh train --name l4-b2-smoke --mode lora --micro-batch-size 2 --smoke
+./colab/runtime.sh train --name sft-lora-v2 --mode lora --micro-batch-size 2
+```
+
+`--micro-batch-size` 也可传给 `run`，只影响 SFT 训练。正式训练按 YAML 中的 `train_batch_size × gradient_accumulation_steps` 保持每次更新的样本数，参数必须是该乘积的正整数因数。学习率、验证批大小和 vLLM 推理批大小保持原值。
+
+| 单次并行样本数 | 梯度累积次数 | 每次更新样本数 | 每轮 2,000 条的更新步数 |
+| ---: | ---: | ---: | ---: |
+| 1（原配置） | 16 | 16 | 125 |
+| 2（建议先测试） | 8 | 16 | 125 |
+| 4（显存充足时再测试） | 4 | 16 | 125 |
+
+- 训练批大小大于 1 时，默认开启 `sft.group_by_length`，将长度相近的样本分组以减少补齐。这会改变样本顺序。只想比较批大小时可设为 `false`，不同批处理方式仍可能有数值差异。
+- `--smoke` 关闭梯度累积，只更新两步。批大小大于 1 时选取训练集中最长的两个批次，验证仍取前 4 条。试跑用于检查显存，无法保证正式训练一定不会显存不足，也不适合用来比较吞吐量。
+- 比较同一 GPU、同一数据集和相同轮数下的正式训练。查看 `metrics.json` 的 `train.train_samples_per_second`、`train.train_runtime` 和 `performance`，也可直接打开 `report.html`。峰值显存覆盖训练及验证，按 PyTorch 分配和预留量分别统计，单位为 GiB。它们与 `nvidia-smi` 的整卡占用口径不同。
+
 ### 实时进度和离线图表
 
 `run`、`evaluate` 和 `train` 默认显示进度条。进度写入标准错误流，终端原行刷新，重定向到文件时定期输出纯文本。模型加载时间不计入预计剩余时间。
