@@ -27,7 +27,15 @@ unset HF_TOKEN
 
 确认 Drive 中的 `toolforge-runtime.tar.gz` 和 `.sha256` 文件同步完成后再切换到 GPU。打包失败时可在同一运行时单独重试 `pack`。
 
-`pack` 默认使用 `nproc` 检测到的 CPU 数并行压缩。优先使用系统中的 `pigz`，缺少时自动使用 Python 标准库的多线程压缩，无需安装依赖。可用 `TOOLFORGE_PACK_THREADS=2 ./colab/runtime.sh pack` 手动指定线程数。终端会定期显示已处理的未压缩数据量，然后提示校验和复制阶段。新旧归档都用原来的 `restore` 命令解包。只同步 Git 代码或更换运行时无需重新打包。
+`pack` 默认使用 `nproc` 检测到的 CPU 数并行压缩。优先使用系统中的 `pigz`，缺少时自动使用 Python 标准库的多线程压缩，无需安装依赖。可用 `TOOLFORGE_PACK_THREADS=2 ./colab/runtime.sh pack` 手动指定线程数。只同步 Git 代码或更换运行时无需重新打包。
+
+终端进度条会显示百分比、已处理量、总量、平均速度和预计剩余时间。交互式终端原行刷新，重定向到日志时每隔约 10 秒输出一行。
+
+| 进度条 | 统计口径 |
+| --- | --- |
+| `Pack` | 进入压缩器的 tar 字节数。总量按目录大小估计，包含归档头和对齐填充时可能短暂停在 99% |
+| `Upload` | 从本地压缩包写入 Drive 的字节数，同时计算 SHA-256 |
+| `Restore` | 从 Drive 读取并送入解压器的压缩字节数，解压和校验都成功后才显示 100% |
 
 ### 2. GPU 恢复和试跑
 
@@ -39,7 +47,7 @@ cd /content/ToolForge
 ./colab/runtime.sh run --smoke
 ```
 
-`restore` 只需在新运行时执行一次，已有环境可用 `./colab/runtime.sh check` 检查。试跑每个划分取 2 条，训练更新 2 步，验证取 4 条。试跑分数仅用于检查流程。
+`restore` 兼容旧的 `.tar.gz` 和 `.sha256` 文件，只需在新运行时执行一次。恢复进度达到 100% 后还会执行环境检查和测试，请等命令成功结束再启动实验。已有环境可用 `./colab/runtime.sh check` 检查。试跑每个划分取 2 条，训练更新 2 步，验证取 4 条。试跑分数仅用于检查流程。
 
 ### 3. 正式实验
 
@@ -56,6 +64,25 @@ cd /content/ToolForge
 | 加载训练结果复测并与基线比较 | `warmup-lora-eval` |
 
 省略 `--name` 会使用 UTC 时间戳，`--smoke` 会给前缀追加 `-smoke`。省略 `--mode` 使用 YAML 的 `sft.mode`，指定 `--mode full` 可进行全参数训练。不同实验使用不同前缀，避免覆盖旧结果。可用 `--config configs/experiment.yaml` 选择配置文件。
+
+### 实时进度和离线图表
+
+`run`、`evaluate` 和 `train` 默认显示进度条。进度写入标准错误流，终端原行刷新，重定向到文件时定期输出纯文本。模型加载时间不计入预计剩余时间。
+
+| 阶段 | 进度条的计数方式 | 实时指标 |
+| --- | --- | --- |
+| `Eval` | 所有划分和 shot 数的总预测条数，默认 2,800 条。每个推理批次完成后更新 | 整轮平均速度、预计剩余时间、当前划分的已完成条数及累计逐字符准确率 EM |
+| `Train` | 优化器更新步，梯度累积的多个小批次合并计一步 | 训练速度、预计剩余时间、最近一次记录的 Loss 和学习率。默认每 5 步记录，试跑每步记录 |
+| `Valid` | 每轮训练结束后的验证批次数 | 验证速度、预计剩余时间、验证结束时的平均 Loss |
+
+每个阶段结束后会在该阶段目录生成 `report.html`，随其他结果一起保存到 Drive。把文件下载到本地，用浏览器直接打开即可，无需联网或登录 W&B。评测报告按划分和 shot 数展示指标与基线差异，训练报告展示损失和学习率曲线。默认只训练一轮，验证损失只有一个点。
+
+旧实验可用下列命令从已有 `summary.json` 或 `metrics.json` 补生成报告。使用实际的阶段目录名，优先查找 `/content/toolforge-runs/`，本地目录不存在时查找已挂载的 Drive。报告写入找到的目录，无需恢复模型或使用 GPU。
+
+```bash
+./colab/runtime.sh report warmup-lora
+./colab/runtime.sh report warmup-lora-eval
+```
 
 ### 分阶段运行和重试
 
@@ -78,7 +105,7 @@ cd /content/ToolForge
 
 - [pyproject.toml](pyproject.toml) 固定主要依赖。CPU 运行时会把 uv 安装到独立目录，由 uv 管理 Python 3.11 和 `.venv`，首次解析时在运行目录生成 `uv.lock`。CPU 阶段也安装带 CUDA 的 PyTorch 和 vLLM。
 - [colab/runtime.sh](colab/runtime.sh) 将解释器、虚拟环境、锁文件、Qwen3 权重、原始 xLAM 快照、固定划分和清单一起归档为 `MyDrive/ToolForge/toolforge-runtime.tar.gz`。同名归档不会被覆盖。请预留下载、解包和输出所需空间，归档按模型和数据许可保存在个人网盘。
-- GPU 运行时先将归档复制到本地，校验 SHA-256，再恢复到原路径 `/content/toolforge-runtime`，保留虚拟环境的绝对路径和符号链接。只恢复自己制作的可信归档。依赖相同的 Linux x86_64 运行时和兼容的 NVIDIA 驱动。恢复后训练和推理都启用 Hugging Face 离线模式。
+- GPU 运行时从 Drive 顺序读取一次归档，边预读、边计算 SHA-256、边解压到 `/content` 下的临时目录，省去整份压缩包的本地副本。解压和校验成功后才将目录改名为 `/content/toolforge-runtime`，保留虚拟环境的绝对路径和符号链接。校验或解压失败时自动清理临时目录。只恢复自己制作的可信归档。依赖相同的 Linux x86_64 运行时和兼容的 NVIDIA 驱动。恢复后训练和推理都启用 Hugging Face 离线模式。
 - Git 工作区独立于归档。只改训练学习率、批大小等参数时直接同步代码即可。若修改依赖、模型或数据来源，请重新在 CPU 构建并换一个 Drive 存储目录。如果只改种子、划分或长度限制，可在 CPU 恢复后运行 `bash colab/runtime.sh python -m toolforge.prepare --offline` 重新划分，再换目录打包。
 
 ## 实验定义

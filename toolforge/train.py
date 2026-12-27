@@ -1,7 +1,59 @@
 """Warm-up SFT with TRL's completion-only token cross-entropy."""
 
 from .common import MODEL, finish_run, load_config, load_split, new_run, parser, start_wandb, write_json
+from .progress import Progress
 from .protocol import sft_features
+from .report import save_report
+
+
+def training_progress(validation_batches):
+    """Keep Transformers optional for the CPU-only CLI and offline tests."""
+    from transformers import TrainerCallback
+
+    class TrainingProgress(TrainerCallback):
+        train = None
+        validation = None
+        detail = ""
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            if state.is_world_process_zero:
+                self.train = Progress("Train", state.max_steps, "step")
+
+        def on_step_end(self, args, state, control, **kwargs):
+            # Trainer's global_step counts optimizer updates, including gradient accumulation.
+            if self.train and state.global_step < state.max_steps:
+                self.train.update(state.global_step - self.train.done, self.detail)
+
+        def on_log(self, args, state, control, logs=None, **kwargs):
+            if self.train and logs and "loss" in logs:
+                self.detail = f"loss {logs['loss']:.4f}"
+                if logs.get("learning_rate") is not None:
+                    self.detail += f" lr {logs['learning_rate']:.2g}"
+                if state.global_step < state.max_steps and self.train.tty:
+                    self.train.update(0, self.detail, force=True)
+
+        def on_epoch_end(self, args, state, control, **kwargs):
+            if self.train:
+                self.train.update(state.global_step - self.train.done, self.detail,
+                                  newline=True, finished=state.global_step >= state.max_steps)
+
+        def on_prediction_step(self, args, state, control, eval_dataloader=None, **kwargs):
+            if not self.train:
+                return
+            if self.validation is None:
+                batches = len(eval_dataloader) if eval_dataloader is not None else validation_batches
+                self.validation = Progress("Valid", batches, "batch")
+            self.validation.update(1)
+
+        def on_evaluate(self, args, state, control, metrics=None, **kwargs):
+            if self.validation:
+                loss = (metrics or {}).get("eval_loss")
+                self.validation.finish(f"loss {loss:.4f}" if loss is not None else "")
+                # Validation time would inflate the next epoch's training ETA.
+                self.train.start += self.validation.last - self.validation.start
+                self.validation = None
+
+    return TrainingProgress()
 
 
 def main():
@@ -21,6 +73,7 @@ def main():
     from datasets import Dataset
     from peft import LoraConfig
     from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
+    from transformers.trainer_callback import PrinterCallback
     from trl import SFTConfig, SFTTrainer
 
     if not torch.cuda.is_available():
@@ -70,14 +123,18 @@ def main():
         gradient_accumulation_steps=1 if args.smoke else settings["gradient_accumulation_steps"],
         gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
         bf16=bf16, fp16=not bf16,
-        logging_steps=1 if args.smoke else settings["logging_steps"],
+        logging_steps=1 if args.smoke else settings["logging_steps"], disable_tqdm=True,
         eval_strategy="epoch", prediction_loss_only=True, save_strategy="no",
         report_to=["wandb"] if run else [],
     )
+    batch_size = settings["eval_batch_size"]
     trainer = SFTTrainer(
         model=model, args=training_args, train_dataset=train, eval_dataset=validation,
         processing_class=tokenizer, peft_config=adapter,
+        callbacks=[training_progress((len(validation) + batch_size - 1) // batch_size)],
     )
+    # Only replace the console printer. Trainer history and W&B logging stay active.
+    trainer.remove_callback(PrinterCallback)
     # Verify the installed collator honors the prefix and padding masks before training.
     sample = [train[0], train[-1]]
     labels = trainer.data_collator(sample)["labels"].tolist()
@@ -95,6 +152,7 @@ def main():
     if run:
         run.finish()
     print(f"{mode} export: {export}")
+    save_report(path)
     finish_run(path)
 
 

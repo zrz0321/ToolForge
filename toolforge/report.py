@@ -1,0 +1,163 @@
+"""Standalone, offline HTML reports built only from saved aggregate metrics."""
+
+import argparse
+import math
+import sys
+from html import escape
+
+from .common import DRIVE, read_json, run_path
+
+
+STYLE = """
+*{box-sizing:border-box}
+body{background:#f3f6f9;color:#172b42;font:15px/1.5 system-ui,sans-serif;margin:0}
+main{max-width:1160px;margin:auto;padding:36px 20px}
+header{color:#07685d;font-weight:700;letter-spacing:.09em}
+h1{font-size:28px;overflow-wrap:anywhere;margin:5px 0 24px}
+h2{font-size:18px;margin:0 0 10px}
+section{background:white;border:1px solid #dde4ec;border-radius:14px;padding:22px;margin:16px 0;overflow:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;white-space:nowrap}
+td,th{text-align:right;padding:11px 8px;border-bottom:1px solid #e4eaf0}
+th:first-child{text-align:left}
+td.bar{min-width:105px;background:linear-gradient(90deg,var(--fill) var(--value),transparent 0) no-repeat left bottom/100% 5px}
+p,thead,svg{color:#52667c;font-size:13px}
+svg{display:block;width:100%;min-width:560px}
+text{fill:currentColor}
+.legend{display:inline-block;padding-left:9px;margin-right:18px;border-left:8px solid}
+.scores{font-variant-numeric:tabular-nums;min-width:465px}
+.score{display:grid;grid-template-columns:160px 1fr 95px;align-items:center;gap:15px;padding:11px 0;border-top:1px solid #e4eaf0}
+.series{display:grid;grid-template-columns:1fr 72px;align-items:center;gap:3px 10px;text-align:right;font-size:13px}
+.track{height:10px;background:#edf2f7;border-radius:2px}
+.track div{height:100%;border-radius:inherit}
+.score small{display:block;color:#52667c}
+.change{text-align:right;font-weight:600}
+@media(max-width:650px){section{padding:14px}main{padding:20px 10px}h1{font-size:22px}}
+"""
+BLUE, GREEN, ORANGE = "#2862bf", "#007969", "#c35416"
+
+
+def bar(value, color=GREEN):
+    return f'<td class="bar" style="--value:{value:.3%};--fill:{color}">{value:.2%}</td>'
+
+
+def score_bar(value, color):
+    return (f'<div class="track"><div style="width:{value:.3%};background:{color}"></div></div>'
+            f'<span>{value:.2%}</span>')
+
+
+def evaluation(summary):
+    delta = summary.get("delta", {})
+    metrics = {"format_valid": "格式合规", "tool_sequence_match": "工具序列匹配",
+               "argument_names_valid": "参数名合规", "no_call": "明确拒绝调用", "length_limit": "截断"}
+    metrics = {k: v for k, v in metrics.items() if any(k in row for row in summary["results"].values())}
+    legend = f'<span class="legend" style="border-color:{GREEN}">本次评测</span>'
+    if delta:
+        legend = f'<span class="legend" style="border-color:{BLUE}">基线</span>' + legend
+    scores, rows = [], []
+    for key, stats in summary["results"].items():
+        em = stats["exact_match"]
+        count = f'<small>{int(stats["count"])} 条样本</small>' if "count" in stats else ""
+        bars = score_bar(em, GREEN)
+        change_text = ""
+        if delta:
+            change = delta[key]["exact_match"]
+            bars = score_bar(max(0, min(1, em - change)), BLUE) + bars
+            color = GREEN if change > 0 else ORANGE if change < 0 else "#52667c"
+            change_text = f'<span class="change" style="color:{color}">{100*change:+.2f} pp</span>'
+        scores.append(f'<div class="score"><div>{escape(key)}{count}</div>'
+                      f'<div class="series">{bars}</div>{change_text}</div>')
+        cells = [f'<th>{escape(key)}</th>', bar(em)]
+        cells.extend(bar(stats[k], BLUE) if k in stats else "<td>—</td>" for k in metrics)
+        rows.append("<tr>" + "".join(cells) + "</tr>")
+    note = "右侧为本次评测相对基线的变化，单位为百分点。" if delta else ""
+    result = (f'<section><h2>逐字符准确率</h2><p>{legend}{note}</p>'
+              f'<div class="scores">{"".join(scores)}</div></section>')
+    if metrics:
+        headers = "".join(f"<th>{title}</th>" for title in ["评测集", "准确率", *metrics.values()])
+        result += ('<section><h2>本次评测明细</h2>'
+                   f'<table><thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></section>')
+    return result
+
+
+def curve(title, history, series):
+    values = {}
+    for key, label, color in series:
+        points = [(int(r["step"]), r[key]) for r in history if "step" in r
+                  and isinstance(r.get(key), (int, float)) and math.isfinite(r[key])]
+        if points:
+            values[label, color] = points
+    if not values:
+        return ""
+    points = [p for line in values.values() for p in line]
+    xmax = max(1, max(int(x) for x, _ in points))
+    ymax = max(y for _, y in points) or 1
+    legend, svg = [], []
+    for i in range(5):
+        y = 204 - i * 45
+        svg.append(f'<path d="M85 {y}H895" stroke="#dce4ed"/>'
+                   f'<text x="73" y="{y+4}" text-anchor="end">{ymax*i/4:.3g}</text>')
+    for x in sorted({round(i * xmax / 5) for i in range(6)}):
+        svg.append(f'<text x="{85+810*x/xmax:.1f}" y="228" text-anchor="middle">{x}</text>')
+    for (label, color), samples in values.items():
+        legend.append(f'<span class="legend" style="border-color:{color}">{label} · 最近值 {samples[-1][1]:.5g}</span>')
+        coords = [(85 + 810 * x / xmax, 204 - 180 * y / ymax) for x, y in samples]
+        line = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+        svg.append(f'<polyline points="{line}" stroke="{color}" stroke-width="2.5" fill="none"/>')
+        for (x, y), (step, value) in zip(coords, samples):
+            svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.5" fill="{color}">'
+                       f'<title>{label} · step {step} · {value:.6g}</title></circle>')
+    return (f'<section><h2>{title}</h2><p>{"".join(legend)}</p>'
+            f'<svg viewBox="0 0 930 260" role="img" aria-label="{title}">'
+            f'{"".join(svg)}<text x="490" y="255" text-anchor="middle">优化器更新步</text></svg></section>')
+
+
+def training(metrics):
+    history = metrics["history"]
+    loss = curve("交叉熵损失", history, [("loss", "训练", BLUE), ("eval_loss", "验证", ORANGE)])
+    lr = curve("学习率", history, [("learning_rate", "学习率", GREEN)])
+    if not loss and not lr:
+        return "<p>日志中没有可绘制的损失或学习率记录。</p>"
+    return "<p>仅展示已记录的数值。将鼠标停在数据点上可查看步数和数值。</p>" + loss + lr
+
+
+def write_report(path):
+    if (path / "summary.json").is_file():
+        title = "生成评测"
+        body = evaluation(read_json(path / "summary.json"))
+    else:
+        title = "SFT 训练"
+        body = training(read_json(path / "metrics.json"))
+    output = path / "report.html"
+    output.write_text(
+        f'<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<title>ToolForge · {escape(path.name)}</title><style>{STYLE}</style>'
+        f'<main><header>TOOLFORGE / {title}</header><h1>{escape(path.name)}</h1>{body}</main></html>',
+        encoding="utf-8",
+    )
+    print(f"Report saved to {output}", flush=True)
+
+
+def save_report(path):
+    """A rendering error must not prevent archiving a finished experiment."""
+    try:
+        write_report(path)
+    except (OSError, KeyError, ValueError, TypeError) as error:
+        print(f"Could not generate report: {error}", file=sys.stderr, flush=True)
+
+
+def main():
+    cli = argparse.ArgumentParser(prog="./colab/runtime.sh report", description=__doc__)
+    cli.add_argument("name", help="Local or Drive stage name, e.g. warmup-lora")
+    args = cli.parse_args()
+    try:
+        path = run_path(args.name)
+        if not path.exists():
+            path = DRIVE / "runs" / path.name
+        write_report(path)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        sys.exit(f"Report unavailable: {error}")
+
+
+if __name__ == "__main__":
+    main()

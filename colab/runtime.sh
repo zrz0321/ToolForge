@@ -8,12 +8,13 @@ Usage: ./colab/runtime.sh COMMAND [OPTIONS]
 
   build [--config FILE]    Install with uv, fetch snapshots and prepare splits on CPU
   pack                     Parallel gzip to Drive (TOOLFORGE_PACK_THREADS defaults to nproc)
-  restore                  Verify and unpack in a fresh runtime
+  restore                  Stream, verify and extract from Drive in one pass
   check                    Check the restored environment and run tests
   run [--smoke] [--name PREFIX] [--mode lora|full] [--config FILE]
                            Baseline, SFT and comparison, auto-saving each stage
   evaluate --name NAME     Evaluate the base model or an export and save to Drive
   train --name NAME        Train and save to Drive
+  report NAME              Render an offline HTML report for a saved stage
   sync NAME                Retry a completed stage's Drive copy
   python ...               Invoke the managed Python interpreter offline
 
@@ -23,6 +24,7 @@ HELP
 action=${1:-help}
 case "$action" in
     help|-h|--help) usage; exit 0 ;;
+    report) shift; exec python3 -B -m toolforge.report "$@" ;;
     build|pack|restore|check|run|train|evaluate|sync|python) shift ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -90,16 +92,14 @@ case "$action" in
             exit 1
         fi
         check_runtime
-        echo "[1/3] Compressing with $threads worker(s), reporting uncompressed bytes ..."
+        echo "[1/2] Measuring and compressing with $threads worker(s) ..."
+        total=$(du -sb --exclude='__pycache__' --exclude="$rt/model/.cache" "$rt" | cut -f1)
         tar -C /content --exclude='__pycache__' --exclude='model/.cache' \
-            --checkpoint=32768 --checkpoint-action='echo=%T' -cf - toolforge-runtime \
+            -cf - toolforge-runtime \
+            | "$python" -m toolforge.archive meter "$total" \
             | "$python" -m toolforge.compress "$threads" > "/content/$archive"
-        echo "[2/3] Computing SHA-256 ..."
-        (cd /content && sha256sum "$archive" > "$archive.sha256")
-        echo "[3/3] Copying $(du -h "/content/$archive" | cut -f1) to $drive ..."
-        cp "/content/$archive" "$drive/$archive.partial"
-        cp "/content/$archive.sha256" "$drive/"
-        mv "$drive/$archive.partial" "$drive/$archive"
+        echo "[2/2] Computing SHA-256 while uploading to Drive ..."
+        "$python" -m toolforge.archive upload "/content/$archive" "$drive/$archive"
         echo "Saved to $drive/$archive"
         ;;
     restore)
@@ -107,9 +107,9 @@ case "$action" in
             echo "$rt exists. Use check to reuse it, or restore in a new runtime." >&2
             exit 1
         fi
-        cp "$drive/$archive" "/content/$archive"
-        (cd /content && sha256sum -c "$drive/$archive.sha256")
-        tar -C /content -xzf "/content/$archive"
+        echo "[1/2] Streaming from Drive, verifying SHA-256 and extracting ..."
+        python3 -B -m toolforge.archive restore "$drive/$archive" "$rt"
+        echo "[2/2] SHA-256 verified. Checking the restored environment ..."
         export HF_HUB_OFFLINE=1
         check_runtime
         ;;

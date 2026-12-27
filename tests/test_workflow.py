@@ -6,7 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -75,6 +75,7 @@ class WorkflowTests(unittest.TestCase):
                 )),
             }))
             stack.enter_context(redirect_stdout(io.StringIO()))
+            progress = stack.enter_context(redirect_stderr(io.StringIO()))
             with patch.object(sys, "argv", ["prepare", "--offline"]):
                 prepare.main()
             self.assertEqual(len(common.load_split("sft_train", config)), 20)
@@ -87,6 +88,11 @@ class WorkflowTests(unittest.TestCase):
                                              "--baseline", str(runs / "base")]):
                 evaluate.main()
             summary = common.read_json(runs / "after/summary.json")
+            self.assertEqual(progress.getvalue().count("100% 20/20"), 2)
+            self.assertIn("split 5/5 EM 100.0%", progress.getvalue())
+            self.assertNotIn("\r", progress.getvalue())
+            self.assertIn("+100.00", (drive / "runs/after/report.html").read_text())
+            self.assertIn("id_test_0shot", (drive / "runs/base/report.html").read_text())
             self.assertEqual(summary, common.read_json(drive / "runs/after/summary.json"))
             self.assertTrue((drive / "runs/base/_SUCCESS").is_file())
             self.assertEqual(len(summary["demo_ids"]), 3)

@@ -6,7 +6,9 @@ from .common import (
     MODEL, finish_run, load_config, load_split, new_run, parser, read_json, start_wandb, write_json,
 )
 from .engine import BatchEngine
+from .progress import Progress
 from .protocol import END, compact, encode, prompt, response, score
+from .report import save_report
 
 
 def select_demos(train, tokenizer, count, budget):
@@ -22,7 +24,7 @@ def select_demos(train, tokenizer, count, budget):
     raise ValueError("Insufficient context for fixed demonstrations. Check shots and max_model_len.")
 
 
-def evaluate_split(engine, rows, demos, batch_size, path):
+def evaluate_split(engine, rows, demos, batch_size, path, progress=None):
     totals = {}
     with path.open("w", encoding="utf-8") as stream:
         for start in range(0, len(rows), batch_size):
@@ -38,6 +40,12 @@ def evaluate_split(engine, rows, demos, batch_size, path):
                     "finish_reason": result.finish_reason, "tokens": result.tokens, "metrics": metrics,
                 }) + "\n")
             stream.flush()
+            if progress is not None:
+                seen = start + len(batch)
+                progress.update(
+                    len(batch), f"split {seen}/{len(rows)} EM {totals['exact_match'] / seen:.1%}",
+                    newline=seen == len(rows), finished=progress.done + len(batch) == progress.total,
+                )
     return {"count": len(rows), **{k: n / len(rows) for k, n in totals.items()}}
 
 
@@ -91,6 +99,7 @@ def main():
                 if baseline["results"].get(key, {}).get("count") != len(rows):
                     cli.error(f"Missing or different evaluation count for {key}")
 
+    print(f"Loading vLLM for {path.name} ...", flush=True)
     engine = BatchEngine(model, settings, config["seed"], adapter)
     demos = select_demos(
         train, engine.tokenizer, max(settings["shots"]),
@@ -101,12 +110,17 @@ def main():
         cli.error("Baseline used different demonstrations")
     summary = {"demo_ids": demo_ids, "results": {}}
     run = start_wandb(config, path, "evaluation")
+    combinations = len(tests) * len(settings["shots"])
+    total = sum(len(rows) for rows in tests.values()) * len(settings["shots"])
+    progress = None
     for shots in settings["shots"]:
         for split, rows in tests.items():
             key = f"{split}_{shots}shot"
-            print(f"Evaluating {key} ({len(rows)} samples)", flush=True)
+            print(f"[{len(summary['results']) + 1}/{combinations}] {key} ({len(rows)} samples)", flush=True)
+            if progress is None:
+                progress = Progress("Eval", total, "ex")
             stats = evaluate_split(
-                engine, rows, demos[:shots], settings["batch_size"], path / f"{key}.jsonl",
+                engine, rows, demos[:shots], settings["batch_size"], path / f"{key}.jsonl", progress,
             )
             if baseline:
                 before = baseline["results"][key]
@@ -114,12 +128,15 @@ def main():
                     name: value - before[name] for name, value in stats.items() if name != "count"
                 }
             summary["results"][key] = stats
-            print(key, stats, flush=True)
+            print(f"  Exact match {stats['exact_match']:.2%}    Format {stats['format_valid']:.2%}"
+                  f"    Tool sequence {stats['tool_sequence_match']:.2%}    No-call {stats['no_call']:.2%}",
+                  flush=True)
             write_json(path / "summary.json", summary)
             if run:
                 run.log({f"{key}/{k}": v for k, v in stats.items()})
     if run:
         run.finish()
+    save_report(path)
     finish_run(path)
 
 
