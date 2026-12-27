@@ -1,0 +1,99 @@
+# ToolForge
+
+### 核心目标
+
+对小模型进行工具调用的后训练，提升其工具调用的能力，探究不同方法的效果，同时交付一个推理系统，能运行我们微调后的小模型。
+
+### 模型与训练框架
+
+拟采用 Qwen3-1.7B 作为 base model，之后可考虑拓展到 Qwen3-4B，使用 Transformers 加载模型；使用 trl 作为 SFT 训练框架，包括 DPO；使用 PEFT 进行 LoRA，QLoRA 微调；训练后端采用 PyTorch + Accelerate；对于 GRPO（如果之后需要使用），则采用 verl ；推理系统使用 vLLM；
+
+使用 WandB 记录关键信息，使用 YAML/Hydra 记录配置。
+
+我们的实验将在 google colab 上进行，预计使用单卡 A100 （如果能拿到）。
+
+初步实验先不启用 thinking 模式。
+
+### 数据集
+
+采用 [Salesforce xLAM-60k](https://huggingface.co/datasets/Salesforce/xlam-function-calling-60k) 作为单轮（仅）工具调用数据集。对于通用 agent 表现，还需要进一步引入/或者尝试构造多轮对话工具调用数据集。
+
+或许可以考虑，对 xLAM-60k 中的工具调用，撰写程序返回其需要的值，再根据这些值构造单轮/多轮自然对话数据集。
+
+### Sketch
+
+SF T -> 学习工具调用，先构造一个“专用“仅进行工具调用的模型，测试效果。
+
+后续对比 LoRA, QLoRA, RL 等方法的效果。后续尝试多轮通用对话 agent 的训练
+
+### Step 1：数据整理与输入构造
+
+将数据整理成：
+
+```
+<|im_start|>system
+You are a function-calling assistant.
+
+Available tools:
+<tools>
+{"name":"get_weather", "description": ...}
+</tools>
+<|im_end|>
+<|im_start|>user
+What is the weather in Shanghai?
+<|im_end|>
+<|im_start|>assistant
+<tool_call>
+{"name":"get_weather","arguments":{"city":"Shanghai"}}
+</tool_call>
+<|im_end|>
+```
+
+这样的 Qwen-like 对话形式，用 \<tool\> \</tool\> 以及 \<tool_call\> \</tool_call\> 等关键字形式标识出工具调用。
+
+上述是完整的一份对话，若在测试阶段，则不将 tool call 部分（参考答案）加入样本中
+
+### Step 2: 构造通用 vllm 推理引擎，测试原始模型的表现效果
+
+使用 vllm 引擎，实现模型的加载与批量推理。
+
+测试 zero-shot/few-shot 原始模型在该数据集下的表现。
+
+如何评估？**评估方法值得进一步细探究**
+
+格式正确性 -> 是否学会使用工具 -> 正确性；
+
+### Step 2.1: 如何评估模型生成的回答是否符合要求？
+
+- 格式正确性：生成的回答能否被解析，是否有回答格式崩坏
+- 是否学会使用工具：\<tool_call\> \</tool_call\> 等关键字是否出现，各个domain的参数名称是否表述正确
+- 正确性：最初版本可以是字符精确匹配，工具调用的相关参数是否允许顺序切换？还是逐字符匹配合适
+
+### Step 2.2: 初步实验数据集划分
+
+初步实验先不使用全量数据集，按下表数量划分并固定：
+
+| Split                  | 初期使用数量 |
+| ---------------------- | ------------ |
+| SFT Training           | 2,000        |
+| Preference Mining Pool | 1,000        |
+| Validation             | 200          |
+| ID Test                | 500          |
+| OOD Test               | 500          |
+| No-call Test           | 200          |
+
+### Step 3: 预热 SFT
+
+不实用全量数据集，使用少量数据，进行全参数 SFT/部分参数 LoRA，让其学会工具调用
+
+Loss 先采用逐 token CE loss.
+
+格式正确性，是否学会工具在少量预热后能否被掌握
+
+---
+
+以下部分还未完善，请忽略
+
+### Step 4：全量 SFT
+
+使用大量数据进行全量 SFT，观察模型表现效果。

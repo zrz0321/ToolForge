@@ -1,0 +1,127 @@
+"""Evaluate the base model or an SFT export with fixed train-only demonstrations."""
+
+from pathlib import Path
+
+from .common import (
+    MODEL, finish_run, load_config, load_split, new_run, parser, read_json, start_wandb, write_json,
+)
+from .engine import BatchEngine
+from .protocol import END, compact, encode, prompt, response, score
+
+
+def select_demos(train, tokenizer, count, budget):
+    if count == 0:
+        return []
+    chosen = []
+    for row in train:
+        sample = prompt(row["query"], row["tools"]) + response(row["calls"]) + END + "\n"
+        if len(encode(tokenizer, sample)) <= budget // count:
+            chosen.append(row)
+            if len(chosen) == count:
+                return chosen
+    raise ValueError("Insufficient context for fixed demonstrations. Check shots and max_model_len.")
+
+
+def evaluate_split(engine, rows, demos, batch_size, path):
+    totals = {}
+    with path.open("w", encoding="utf-8") as stream:
+        for start in range(0, len(rows), batch_size):
+            batch = rows[start:start + batch_size]
+            prompts = [prompt(row["query"], row["tools"], demos) for row in batch]
+            for row, result in zip(batch, engine.generate(prompts), strict=True):
+                metrics = score(result.text, row)
+                metrics["length_limit"] = result.finish_reason == "length"
+                for name, value in metrics.items():
+                    totals[name] = totals.get(name, 0) + int(value)
+                stream.write(compact({
+                    "id": row["id"], "prediction": result.text, "reference": response(row["calls"]),
+                    "finish_reason": result.finish_reason, "tokens": result.tokens, "metrics": metrics,
+                }) + "\n")
+            stream.flush()
+    return {"count": len(rows), **{k: n / len(rows) for k, n in totals.items()}}
+
+
+def main():
+    cli = parser(__doc__)
+    cli.add_argument("--name", required=True, help="New run directory name")
+    cli.add_argument("--model", type=Path, help="Path to full or adapter export (default: base)")
+    cli.add_argument("--limit", type=int, help="Smoke test: first N records per split")
+    cli.add_argument("--baseline", type=Path, help="Evaluation directory to compare against")
+    args = cli.parse_args()
+    config = load_config(args.config)
+    settings = config["inference"]
+    if args.limit is not None and args.limit < 1:
+        cli.error("--limit must be positive")
+    if not settings["shots"] or min(settings["shots"]) < 0:
+        cli.error("shots must be a non-empty list of non-negative integers")
+
+    if not settings["splits"] or set(settings["splits"]) - {"validation", "id_test", "ood_test", "no_call_test"}:
+        cli.error("Choose one or more evaluation splits")
+    if settings["batch_size"] < 1:
+        cli.error("batch_size must be positive")
+    train = load_split("sft_train", config)
+    tests = {
+        split: load_split(split, config)[:args.limit] for split in settings["splits"]
+    }
+
+    model, adapter = MODEL, None
+    if args.model:
+        if (args.model / "adapter_config.json").is_file():
+            adapter = args.model
+        elif (args.model / "config.json").is_file():
+            model = args.model
+        else:
+            cli.error("Expected a full model or PEFT export directory")
+    config["evaluation"] = {
+        "model": str(model), "adapter": str(adapter) if adapter else None,
+        "limit": args.limit, "baseline": str(args.baseline) if args.baseline else None,
+    }
+    path = new_run(args.name, config)
+    baseline = None
+    if args.baseline:
+        old = read_json(args.baseline / "metadata.json")
+        current = read_json(path / "metadata.json")
+        for key in ("manifest_sha256", "uv_lock_sha256", "protocol_sha256"):
+            if old[key] != current[key]:
+                cli.error(f"Baseline mismatch: {key}")
+        baseline = read_json(args.baseline / "summary.json")
+        for shots in settings["shots"]:
+            for split, rows in tests.items():
+                key = f"{split}_{shots}shot"
+                if baseline["results"].get(key, {}).get("count") != len(rows):
+                    cli.error(f"Missing or different evaluation count for {key}")
+
+    engine = BatchEngine(model, settings, config["seed"], adapter)
+    demos = select_demos(
+        train, engine.tokenizer, max(settings["shots"]),
+        engine.max_input - config["sft"]["max_length"],
+    )
+    demo_ids = [row["id"] for row in demos]
+    if baseline and baseline["demo_ids"] != demo_ids:
+        cli.error("Baseline used different demonstrations")
+    summary = {"demo_ids": demo_ids, "results": {}}
+    run = start_wandb(config, path, "evaluation")
+    for shots in settings["shots"]:
+        for split, rows in tests.items():
+            key = f"{split}_{shots}shot"
+            print(f"Evaluating {key} ({len(rows)} samples)", flush=True)
+            stats = evaluate_split(
+                engine, rows, demos[:shots], settings["batch_size"], path / f"{key}.jsonl",
+            )
+            if baseline:
+                before = baseline["results"][key]
+                summary.setdefault("delta", {})[key] = {
+                    name: value - before[name] for name, value in stats.items() if name != "count"
+                }
+            summary["results"][key] = stats
+            print(key, stats, flush=True)
+            write_json(path / "summary.json", summary)
+            if run:
+                run.log({f"{key}/{k}": v for k, v in stats.items()})
+    if run:
+        run.finish()
+    finish_run(path)
+
+
+if __name__ == "__main__":
+    main()

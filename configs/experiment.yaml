@@ -1,0 +1,42 @@
+seed: 42
+model:
+  repo: Qwen/Qwen3-1.7B
+  revision: main
+data:
+  repo: Salesforce/xlam-function-calling-60k
+  revision: main
+  ood_tool_fraction: 0.15
+  sizes:
+    sft_train: 2000
+    preference_pool: 1000
+    validation: 200
+    id_test: 500
+    ood_test: 500
+    no_call_test: 200
+inference:
+  splits: [validation, id_test, ood_test, no_call_test]
+  shots: [0, 3]
+  max_model_len: 8192
+  max_new_tokens: 512
+  batch_size: 32
+  gpu_memory_utilization: 0.85
+sft:
+  mode: lora
+  max_length: 4096
+  epochs: 1
+  train_batch_size: 1
+  eval_batch_size: 1
+  gradient_accumulation_steps: 16
+  learning_rate:
+    lora: 0.0002
+    full: 0.00002
+  warmup_ratio: 0.05
+  logging_steps: 5
+  lora:
+    r: 16
+    alpha: 32
+    dropout: 0.05
+    target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+wandb:
+  project: ToolForge
+  mode: offline  # online / offline / disabled

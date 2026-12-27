@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Run only on Colab. The managed interpreter and venv must return to the same paths.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+usage() {
+    cat <<'HELP'
+Usage: ./colab/runtime.sh COMMAND [OPTIONS]
+
+  build [--config FILE]    Install with uv, fetch snapshots and prepare splits on CPU
+  pack                     Archive the CPU runtime to mounted Google Drive
+  restore                  Verify and unpack in a fresh runtime
+  check                    Check the restored environment and run tests
+  run [--smoke] [--name PREFIX] [--mode lora|full] [--config FILE]
+                           Baseline, SFT and comparison, auto-saving each stage
+  evaluate --name NAME     Evaluate the base model or an export and save to Drive
+  train --name NAME        Train and save to Drive
+  sync NAME                Retry a completed stage's Drive copy
+  python ...               Invoke the managed Python interpreter offline
+
+Use COMMAND --help for experiment options. Paths are relative to the repo root.
+HELP
+}
+action=${1:-help}
+case "$action" in
+    help|-h|--help) usage; exit 0 ;;
+    build|pack|restore|check|run|train|evaluate|sync|python) shift ;;
+    *) usage >&2; exit 2 ;;
+esac
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    case "$action" in
+        run|sync) exec python3 -B -m toolforge.experiment "$action" --help ;;
+        train|evaluate) exec python3 -B -m "toolforge.$action" --help ;;
+        build) exec python3 -B -m toolforge.prepare --help ;;
+        *) usage; exit 0 ;;
+    esac
+fi
+if [[ "$(uname -sm)" != "Linux x86_64" || ! -d /content ]]; then
+    echo "This script requires a Linux x86_64 Colab runtime." >&2
+    exit 1
+fi
+export TOOLFORGE_HOME=/content/toolforge-runtime
+export TOOLFORGE_RUNS=/content/toolforge-runs
+export UV_PYTHON_INSTALL_DIR="$TOOLFORGE_HOME/python"
+export UV_PYTHON_BIN_DIR="$TOOLFORGE_HOME/bin"
+export UV_PROJECT_ENVIRONMENT="$TOOLFORGE_HOME/.venv"
+export UV_LINK_MODE=copy
+export TOKENIZERS_PARALLELISM=false
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+unset VIRTUAL_ENV PYTHONHOME PYTHONPATH
+rt=$TOOLFORGE_HOME
+python="$rt/.venv/bin/python"
+uv="$rt/bootstrap/bin/uv"
+drive="${TOOLFORGE_DRIVE:-/content/drive/MyDrive/ToolForge}"
+export TOOLFORGE_DRIVE="$drive"
+archive=toolforge-runtime.tar.gz
+
+check_runtime() {
+    cmp pyproject.toml "$rt/pyproject.toml" || {
+        echo "Dependencies changed. Rebuild the CPU archive." >&2
+        exit 1
+    }
+    "$python" -c 'import sys, pathlib; assert pathlib.Path(sys.base_prefix).resolve().is_relative_to(sys.argv[1]), "Python interpreter must reside inside the archive"' "$rt"
+    "$uv" pip check --python "$python"
+    "$python" -c 'from trl import SFTTrainer; import torch, peft, yaml, wandb; print("Torch", torch.__version__, "CUDA", torch.version.cuda)'
+    "$python" -m unittest discover -s tests -v
+}
+
+case "$action" in
+    build)
+        mkdir -p "$rt"
+        if [[ ! -x "$uv" ]]; then
+            python3 -m pip install --quiet --no-deps --target "$rt/bootstrap" 'uv==0.8.14'
+        fi
+        cp pyproject.toml "$rt/"
+        "$uv" sync --directory "$rt" --managed-python --python 3.11 --no-cache
+        check_runtime
+        "$python" -u -m toolforge.prepare "$@"
+        ;;
+    pack)
+        test -f "$rt/data/manifest.json"
+        test -d "$(dirname "$drive")" || { echo "Mount Google Drive first." >&2; exit 1; }
+        mkdir -p "$drive"
+        if [[ -e "$drive/$archive" ]]; then
+            echo "Archive exists. Choose a new TOOLFORGE_DRIVE directory for another build." >&2
+            exit 1
+        fi
+        check_runtime
+        tar -C /content --exclude='__pycache__' --exclude='model/.cache' -cf - toolforge-runtime | gzip -1 > "/content/$archive"
+        (cd /content && sha256sum "$archive" > "$archive.sha256")
+        cp "/content/$archive" "$drive/$archive.partial"
+        cp "/content/$archive.sha256" "$drive/"
+        mv "$drive/$archive.partial" "$drive/$archive"
+        echo "Saved to $drive/$archive"
+        ;;
+    restore)
+        if [[ -e "$rt" ]]; then
+            echo "$rt exists. Use check to reuse it, or restore in a new runtime." >&2
+            exit 1
+        fi
+        cp "$drive/$archive" "/content/$archive"
+        (cd /content && sha256sum -c "$drive/$archive.sha256")
+        tar -C /content -xzf "/content/$archive"
+        export HF_HUB_OFFLINE=1
+        check_runtime
+        ;;
+    check)
+        export HF_HUB_OFFLINE=1
+        check_runtime
+        ;;
+    run|sync|train|evaluate|python)
+        if [[ ! -x "$python" ]]; then
+            echo "Runtime missing. Run ./colab/runtime.sh restore first." >&2
+            exit 1
+        fi
+        export HF_HUB_OFFLINE=1
+        case "$action" in
+            run|sync) exec "$python" -u -m toolforge.experiment "$action" "$@" ;;
+            train|evaluate) exec "$python" -u -m "toolforge.$action" "$@" ;;
+            python) exec "$python" "$@" ;;
+        esac
+        ;;
+esac

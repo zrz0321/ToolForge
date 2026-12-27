@@ -1,0 +1,132 @@
+# ToolForge
+
+[项目计划](docs/ToolForge.md) 的 Step 1–3。在 Google Colab 上准备 xLAM、评测 Qwen3-1.7B、做一次小规模 SFT，再用相同的样本和提示模板复测。代码用 Git 同步，运行环境和实验产物通过个人 Google Drive 保存。
+
+## 从 Colab 终端运行
+
+默认入口为 [colab/runtime.sh](colab/runtime.sh)。整套实验都可以在 Bash 终端运行。本地只需编写和同步代码，无需安装依赖或下载模型。每次切换运行时后，在 Colab 的「文件」面板挂载 Google Drive 并完成授权，然后通过 Git 将代码同步到 `/content/ToolForge`。
+
+```bash
+cd /content/ToolForge
+./colab/runtime.sh --help
+ls /content/drive/MyDrive
+```
+
+脚本默认把归档和实验结果写入 `/content/drive/MyDrive/ToolForge`。可在每次打开终端时用 `export TOOLFORGE_DRIVE=/content/drive/MyDrive/ToolForge-v2` 指定其他目录，父目录必须已挂载。所有相对路径均从仓库根目录解析。
+
+### 1. 首次 CPU 构建
+
+确认 Hugging Face 账号有权访问 [xLAM](https://huggingface.co/datasets/Salesforce/xlam-function-calling-60k)。需要授权时用下列命令输入只读令牌，输入内容不会回显。终端通过环境变量读取密钥。
+
+```bash
+read -rsp 'HF token: ' HF_TOKEN && echo
+export HF_TOKEN
+./colab/runtime.sh build && ./colab/runtime.sh pack
+unset HF_TOKEN
+```
+
+确认 Drive 中的 `toolforge-runtime.tar.gz` 和 `.sha256` 文件同步完成后再切换到 GPU。打包失败时可在同一运行时单独重试 `pack`。
+
+### 2. GPU 恢复和试跑
+
+建议单卡 A100。新运行时重新挂载 Drive、同步 Git 工作区后，在终端执行以下命令。
+
+```bash
+cd /content/ToolForge
+./colab/runtime.sh restore
+./colab/runtime.sh run --smoke
+```
+
+`restore` 只需在新运行时执行一次，已有环境可用 `./colab/runtime.sh check` 检查。试跑每个划分取 2 条，训练更新 2 步，验证取 4 条。试跑分数仅用于检查流程。
+
+### 3. 正式实验
+
+```bash
+./colab/runtime.sh run --name warmup --mode lora
+```
+
+这条命令依次启动三个独立进程。每个阶段成功后自动保存到 Drive，释放显存后执行下一阶段，最后在终端显示逐字符准确率及变化的百分点。
+
+| 阶段 | 本地和 Drive 下的目录名 |
+| --- | --- |
+| 原模型 0-shot 和 3-shot 评测 | `warmup-base` |
+| SFT 训练、验证和模型导出 | `warmup-lora` |
+| 加载训练结果复测并与基线比较 | `warmup-lora-eval` |
+
+省略 `--name` 会使用 UTC 时间戳，`--smoke` 会给前缀追加 `-smoke`。省略 `--mode` 使用 YAML 的 `sft.mode`，指定 `--mode full` 可进行全参数训练。不同实验使用不同前缀，避免覆盖旧结果。可用 `--config configs/experiment.yaml` 选择配置文件。
+
+### 分阶段运行和重试
+
+单独运行 `evaluate` 或 `train` 也会自动复制结果。若已有可复用的基线，可以跳过第一条命令。
+
+```bash
+./colab/runtime.sh evaluate --name base
+./colab/runtime.sh train --name warmup01 --mode lora
+./colab/runtime.sh evaluate --name after01 \
+  --model /content/toolforge-runs/warmup01/export \
+  --baseline /content/toolforge-runs/base
+```
+
+- 本地输出位于 `/content/toolforge-runs/<阶段名>`，成功后复制到 `$TOOLFORGE_DRIVE/runs/<阶段名>`，默认对应 `MyDrive/ToolForge/runs/`。看到 `Saved to` 后可核对目标目录。
+- 如果 Drive 复制失败，流水线会停止，本地结果保留。在当前运行时修复挂载或空间问题后，执行 `./colab/runtime.sh sync warmup01` 重试该阶段的复制，然后按需运行下一条命令。只有存在 `_SUCCESS` 标记的完整阶段可以重试。
+- 更换运行时后，可将先前的基线和训练目录从 Drive 复制回 `/content/toolforge-runs/`，只运行复测。脚本会核对数据清单、协议、依赖锁、示例 ID 和样本数。
+- 训练结束才导出最终权重，训练途中断开仍会丢失当前阶段的进度。此前已保存的阶段不受影响。
+
+### 环境如何保存
+
+- [pyproject.toml](pyproject.toml) 固定主要依赖。CPU 运行时会把 uv 安装到独立目录，由 uv 管理 Python 3.11 和 `.venv`，首次解析时在运行目录生成 `uv.lock`。CPU 阶段也安装带 CUDA 的 PyTorch 和 vLLM。
+- [colab/runtime.sh](colab/runtime.sh) 将解释器、虚拟环境、锁文件、Qwen3 权重、原始 xLAM 快照、固定划分和清单一起归档为 `MyDrive/ToolForge/toolforge-runtime.tar.gz`。同名归档不会被覆盖。请预留下载、解包和输出所需空间，归档按模型和数据许可保存在个人网盘。
+- GPU 运行时先将归档复制到本地，校验 SHA-256，再恢复到原路径 `/content/toolforge-runtime`，保留虚拟环境的绝对路径和符号链接。只恢复自己制作的可信归档。依赖相同的 Linux x86_64 运行时和兼容的 NVIDIA 驱动。恢复后训练和推理都启用 Hugging Face 离线模式。
+- Git 工作区独立于归档。只改训练学习率、批大小等参数时直接同步代码即可。若修改依赖、模型或数据来源，请重新在 CPU 构建并换一个 Drive 存储目录。如果只改种子、划分或长度限制，可在 CPU 恢复后运行 `bash colab/runtime.sh python -m toolforge.prepare --offline` 重新划分，再换目录打包。
+
+## 实验定义
+
+所有默认值见 [configs/experiment.yaml](configs/experiment.yaml)。初次构建会把 Hugging Face 的 `main` 解析到具体提交，写入 `data/manifest.json`。如需从头复现同一批数据，可把其中的 SHA 填回 YAML 的 `revision`。
+
+### Step 1 · 数据和模板
+
+解析 xLAM 的 `query`、`tools`、`answers`，兼容 JSON 字符串和已解析对象。检查工具及参数名，按 ID 和忽略大小写、合并空白后的问题去重。种子默认为 42。超长样本直接跳过，数量不足时终止并报告缺口。固定划分保存在运行目录的 `data/*.jsonl`，读取时核对 SHA-256。
+
+| 划分 | 数量 | 用途和限制 |
+| --- | ---: | --- |
+| `sft_train` | 2,000 | 预热训练和 few-shot 示例的唯一来源 |
+| `preference_pool` | 1,000 | 预留，当前不参与训练和评测 |
+| `validation` | 200 | 验证损失和生成评测 |
+| `id_test` | 500 | 所有目标工具名在训练答案中出现过 |
+| `ood_test` | 500 | 所有目标工具名来自预留集合，训练提示和答案均未出现 |
+| `no_call_test` | 200 | 用独立问题和另一条训练样本的工具列表构造，期望输出 `<no_call/>` |
+
+OOD 按工具名定义。随机预留约 15% 的目标工具名，训练集、偏好池、验证集和 ID 测试的可用工具列表都排除这些名称。No-call 是合成负例。替换后的工具名与原工具列表完全不相交，但不同名称仍可能有相同功能，需结合记录中的 `donor_id` 和 `original_tool_names` 抽查。No-call 只用于测试。
+
+[协议实现](toolforge/protocol.py) 在系统消息的 `<tools>` 中逐行放置工具定义，使用 Qwen3 关闭思考时的空 `<think>` 前缀。评测输入到当前助手前缀为止。训练在其后拼接目标和 `<|im_end|>`。每个调用使用一个独立块，多次调用按参考顺序用单个换行连接。
+
+```text
+<tool_call>
+{"name":"get_weather","arguments":{"city":"Shanghai"}}
+</tool_call>
+```
+
+### Step 2 · 批量评测
+
+vLLM 默认贪心解码，分别跑 0-shot 和 3-shot。示例固定为训练集中满足长度预算的前几条完整对话，训练前后复用相同 ID。保存原始预测、参考、停止原因和各项布尔指标。汇总按划分和 shot 数分别取平均。
+
+| 指标 | 定义 |
+| --- | --- |
+| `exact_match` | 逐字符比较解码文本与规定的参考文本。只去掉终止 EOS。空白、大小写、换行、JSON 字段顺序、参数顺序、调用顺序均影响成绩 |
+| `format_valid` | 完整输出可解析为一个或多个合法结构的工具调用，或明确的 `<no_call/>`。禁止额外说明文字和重复 JSON 键 |
+| `has_tool_call` | 出现完整的一对调用标记，即使 JSON 损坏也可能为真 |
+| `tool_names_valid` | 至少一个调用且所有工具名均在可用列表中 |
+| `argument_names_valid` | 工具名有效，参数均已声明且覆盖必填项。此项不检查参数值和类型 |
+| `tool_sequence_match` | 调用名称序列和参考一致，忽略参数 |
+| `no_call` / `length_limit` | 明确拒绝调用的比例 / 达到生成长度上限的比例 |
+
+参考文本由原始答案生成紧凑 JSON，外层固定为 `name`、`arguments`，保留参数原顺序。预测文本直接比较，不经解析、重新序列化或去空格。对于 No-call 主要看 `exact_match`、`no_call` 和 `has_tool_call`，正确拒绝时工具名和参数名两项为假。
+
+### Step 3 · 预热和对照
+
+Transformers 加载本地模型，TRL SFTTrainer 和 Accelerate 完成单卡训练。默认 PEFT LoRA，秩 16，学习率 2e-4，训练 1 轮。全参数模式学习率 2e-5。训练前检查标签掩码，系统、用户、助手前缀和补齐位置均为 `-100`，只对助手目标及 EOS 计算逐 token 交叉熵。
+
+- `config.yaml`、`metadata.json` 保存配置、Git 提交、协议和数据清单及依赖锁的摘要。
+- 训练的 `metrics.json` 记录训练和验证日志，`export/` 是适配器或完整权重。
+- 评测的 `*_Nshot.jsonl` 保存逐样本结果，`summary.json` 中 `results` 是绝对值，复测的 `delta` 是相对基线的差值。例如 `0.03` 表示上升 3 个百分点。
+- W&B 默认离线写入各实验目录。需要在线同步时将 YAML 的 `wandb.mode` 设为 `online`，在启动实验的终端用 `read -rsp 'W&B key: ' WANDB_API_KEY && echo` 输入密钥并执行 `export WANDB_API_KEY`。设为 `disabled` 可关闭记录。
