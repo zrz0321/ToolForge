@@ -10,7 +10,11 @@ from .train import batch_settings
 
 
 def run_experiment(args):
-    settings = load_config(args.config)["sft"]
+    config = load_config(args.config)
+    shots = config["inference"]["shots"]
+    if not isinstance(shots, list) or 0 not in shots:
+        raise ValueError("run requires 0 in inference.shots for the zero-shot SFT comparison")
+    settings = config["sft"]
     mode = args.mode or settings["mode"]
     if mode not in {"lora", "full"}:
         raise ValueError("Expected lora or full")

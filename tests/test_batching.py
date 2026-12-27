@@ -39,7 +39,8 @@ class BatchingTests(unittest.TestCase):
         for size in (0, -1, 3, 32):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 batch_settings(self.config, size)
-        with patch.object(experiment, "load_config", return_value={"sft": self.config}), \
+        config = {"sft": self.config, "inference": {"shots": [0, 3]}}
+        with patch.object(experiment, "load_config", return_value=config), \
                 patch.object(sys, "argv", ["experiment", "run", "--micro-batch-size", "3"]), \
                 patch("subprocess.run") as child, redirect_stderr(io.StringIO()) as output, \
                 self.assertRaises(SystemExit):

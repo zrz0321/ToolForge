@@ -1,4 +1,4 @@
-"""Evaluate the base model or an SFT export with fixed train-only demonstrations."""
+"""Evaluate test splits. Only the base model uses few-shot demonstrations."""
 
 from pathlib import Path
 
@@ -52,7 +52,7 @@ def evaluate_split(engine, rows, demos, batch_size, path, progress=None):
 def main():
     cli = parser(__doc__)
     cli.add_argument("--name", required=True, help="New run directory name")
-    cli.add_argument("--model", type=Path, help="Path to full or adapter export (default: base)")
+    cli.add_argument("--model", type=Path, help="Evaluate a full or adapter export zero-shot (default: base)")
     cli.add_argument("--limit", type=int, help="Smoke test: first N records per split")
     cli.add_argument("--baseline", type=Path, help="Evaluation directory to compare against")
     args = cli.parse_args()
@@ -60,14 +60,23 @@ def main():
     settings = config["inference"]
     if args.limit is not None and args.limit < 1:
         cli.error("--limit must be positive")
-    if not settings["shots"] or min(settings["shots"]) < 0:
+    if args.model is not None:
+        settings["shots"] = [0]
+    shot_counts = settings["shots"]
+    if not isinstance(shot_counts, list) or not shot_counts or any(type(n) is not int or n < 0 for n in shot_counts):
         cli.error("shots must be a non-empty list of non-negative integers")
 
-    if not settings["splits"] or set(settings["splits"]) - {"validation", "id_test", "ood_test", "no_call_test"}:
-        cli.error("Choose one or more evaluation splits")
+    if not isinstance(settings["splits"], list):
+        cli.error("splits must be a list of test splits")
+    if "validation" in settings["splits"]:
+        print("Skipping validation from the old config. It is used only during training.", flush=True)
+        settings["splits"] = [split for split in settings["splits"] if split != "validation"]
+    if not settings["splits"] or set(settings["splits"]) - {"id_test", "ood_test", "no_call_test"}:
+        cli.error("Choose one or more test splits from id_test, ood_test, no_call_test")
     if settings["batch_size"] < 1:
         cli.error("batch_size must be positive")
-    train = load_split("sft_train", config)
+    max_shots = max(shot_counts)
+    train = load_split("sft_train", config) if max_shots else []
     tests = {
         split: load_split(split, config)[:args.limit] for split in settings["splits"]
     }
@@ -93,7 +102,7 @@ def main():
             if old[key] != current[key]:
                 cli.error(f"Baseline mismatch: {key}")
         baseline = read_json(args.baseline / "summary.json")
-        for shots in settings["shots"]:
+        for shots in shot_counts:
             for split, rows in tests.items():
                 key = f"{split}_{shots}shot"
                 if baseline["results"].get(key, {}).get("count") != len(rows):
@@ -101,19 +110,20 @@ def main():
 
     print(f"Loading vLLM for {path.name} ...", flush=True)
     engine = BatchEngine(model, settings, config["seed"], adapter)
-    demos = select_demos(
-        train, engine.tokenizer, max(settings["shots"]),
-        engine.max_input - config["sft"]["max_length"],
-    )
+    demos = []
+    if max_shots:
+        demos = select_demos(
+            train, engine.tokenizer, max_shots, engine.max_input - config["sft"]["max_length"],
+        )
     demo_ids = [row["id"] for row in demos]
-    if baseline and baseline["demo_ids"] != demo_ids:
+    if baseline and max_shots and baseline["demo_ids"] != demo_ids:
         cli.error("Baseline used different demonstrations")
     summary = {"demo_ids": demo_ids, "results": {}}
     run = start_wandb(config, path, "evaluation")
-    combinations = len(tests) * len(settings["shots"])
-    total = sum(len(rows) for rows in tests.values()) * len(settings["shots"])
+    combinations = len(tests) * len(shot_counts)
+    total = sum(len(rows) for rows in tests.values()) * len(shot_counts)
     progress = None
-    for shots in settings["shots"]:
+    for shots in shot_counts:
         for split, rows in tests.items():
             key = f"{split}_{shots}shot"
             print(f"[{len(summary['results']) + 1}/{combinations}] {key} ({len(rows)} samples)", flush=True)

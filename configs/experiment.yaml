@@ -14,8 +14,8 @@ data:
     ood_test: 500
     no_call_test: 200
 inference:
-  splits: [validation, id_test, ood_test, no_call_test]
-  shots: [0, 3]
+  splits: [id_test, ood_test, no_call_test]
+  shots: [0, 3]  # Base model only. SFT exports always use zero-shot.
   max_model_len: 8192
   max_new_tokens: 512
   batch_size: 32

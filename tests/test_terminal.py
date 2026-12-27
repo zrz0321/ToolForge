@@ -37,8 +37,11 @@ class TerminalTests(unittest.TestCase):
                 (path / "export").mkdir()
             else:
                 value = 0.75 if "--baseline" in args else 0.25
+                results = {"id_test_0shot": {"exact_match": value}}
+                if "--baseline" not in args:
+                    results["id_test_3shot"] = {"exact_match": 0.5}
                 common.write_json(path / "summary.json", {
-                    "results": {"id_test_0shot": {"exact_match": value}},
+                    "results": results,
                     "delta": {"id_test_0shot": {"exact_match": value - 0.25}},
                 })
             common.finish_run(path)
@@ -47,6 +50,7 @@ class TerminalTests(unittest.TestCase):
         argv = ["experiment", "run", "--name", "demo", "--smoke", "--config", "toy.yaml",
                 "--micro-batch-size", "2"]
         with patch.object(sys, "argv", argv), patch.object(experiment, "load_config", return_value={
+            "inference": {"shots": [0, 3]},
             "sft": {"mode": "lora", "train_batch_size": 1, "gradient_accumulation_steps": 16},
         }), patch.object(subprocess, "run", side_effect=stage), redirect_stdout(output):
             experiment.main()
@@ -68,11 +72,23 @@ class TerminalTests(unittest.TestCase):
         self.assertIn(self.runs / "demo-smoke-base", calls[2][2])
         self.assertIn(self.runs / "demo-smoke-lora/export", calls[2][2])
         self.assertIn("+50.00", output.getvalue())
+        self.assertNotIn("id_test_3shot", output.getvalue())
+
+    def test_missing_zero_shot_baseline_stops_before_training(self):
+        config = {"sft": {"mode": "lora"}, "inference": {"shots": [3]}}
+        with patch.object(sys, "argv", ["experiment", "run"]), \
+                patch.object(experiment, "load_config", return_value=config), \
+                patch.object(subprocess, "run") as run, patch.object(sys, "stderr", io.StringIO()) as error:
+            with self.assertRaises(SystemExit):
+                experiment.main()
+            self.assertIn("inference.shots", error.getvalue())
+            run.assert_not_called()
 
     def test_preflight_and_stage_failure_stop_pipeline(self):
         argv = ["experiment", "run", "--name", "demo", "--mode", "full"]
         failure = subprocess.CalledProcessError(3, "evaluate")
-        with patch.object(sys, "argv", argv), patch.object(experiment, "load_config", return_value={"sft": {}}), \
+        config = {"sft": {}, "inference": {"shots": [0]}}
+        with patch.object(sys, "argv", argv), patch.object(experiment, "load_config", return_value=config), \
                 patch.object(subprocess, "run", side_effect=failure) as run:
             with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
                 experiment.main()

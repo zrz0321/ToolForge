@@ -61,7 +61,7 @@ cd /content/ToolForge
 | --- | --- |
 | 原模型 0-shot 和 3-shot 评测 | `warmup-base` |
 | SFT 训练、验证和模型导出 | `warmup-lora` |
-| 加载训练结果复测并与基线比较 | `warmup-lora-eval` |
+| 仅做 0-shot 复测，与原模型的 0-shot 结果比较 | `warmup-lora-eval` |
 
 省略 `--name` 会使用 UTC 时间戳，`--smoke` 会给前缀追加 `-smoke`。省略 `--mode` 使用 YAML 的 `sft.mode`，指定 `--mode full` 可进行全参数训练。不同实验使用不同前缀，避免覆盖旧结果。可用 `--config configs/experiment.yaml` 选择配置文件。
 
@@ -92,7 +92,7 @@ cd /content/ToolForge
 
 | 阶段 | 进度条的计数方式 | 实时指标 |
 | --- | --- | --- |
-| `Eval` | 所有划分和 shot 数的总预测条数，默认 2,800 条。每个推理批次完成后更新 | 整轮平均速度、预计剩余时间、当前划分的已完成条数及累计逐字符准确率 EM |
+| `Eval` | 默认原模型预测 2,400 条，SFT 后预测 1,200 条。每个推理批次完成后更新 | 整轮平均速度、预计剩余时间、当前划分的已完成条数及累计逐字符准确率 EM |
 | `Train` | 优化器更新步，梯度累积的多个小批次合并计一步 | 训练速度、预计剩余时间、最近一次记录的 Loss 和学习率。默认每 5 步记录，试跑每步记录 |
 | `Valid` | 每轮训练结束后的验证批次数 | 验证速度、预计剩余时间、验证结束时的平均 Loss |
 
@@ -119,7 +119,7 @@ cd /content/ToolForge
 
 - 本地输出位于 `/content/toolforge-runs/<阶段名>`，成功后复制到 `$TOOLFORGE_DRIVE/runs/<阶段名>`，默认对应 `MyDrive/ToolForge/runs/`。看到 `Saved to` 后可核对目标目录。
 - 如果 Drive 复制失败，流水线会停止，本地结果保留。在当前运行时修复挂载或空间问题后，执行 `./colab/runtime.sh sync warmup01` 重试该阶段的复制，然后按需运行下一条命令。只有存在 `_SUCCESS` 标记的完整阶段可以重试。
-- 更换运行时后，可将先前的基线和训练目录从 Drive 复制回 `/content/toolforge-runs/`，只运行复测。脚本会核对数据清单、协议、依赖锁、示例 ID 和样本数。
+- 更换运行时后，可将先前的基线和训练目录从 Drive 复制回 `/content/toolforge-runs/`，只运行复测。脚本会核对数据清单、协议、依赖锁和对应测试集的样本数。旧基线中的验证集和 few-shot 结果不影响 0-shot 对比。只有进行 few-shot 对比时才核对示例 ID。
 - 训练结束才导出最终权重，训练途中断开仍会丢失当前阶段的进度。此前已保存的阶段不受影响。
 
 ### 环境如何保存
@@ -141,7 +141,7 @@ cd /content/ToolForge
 | --- | ---: | --- |
 | `sft_train` | 2,000 | 预热训练和 few-shot 示例的唯一来源 |
 | `preference_pool` | 1,000 | 预留，当前不参与训练和评测 |
-| `validation` | 200 | 验证损失和生成评测 |
+| `validation` | 200 | 仅在每轮 SFT 结束时计算验证损失（`eval_loss`） |
 | `id_test` | 500 | 所有目标工具名在训练答案中出现过 |
 | `ood_test` | 500 | 所有目标工具名来自预留集合，训练提示和答案均未出现 |
 | `no_call_test` | 200 | 用独立问题和另一条训练样本的工具列表构造，期望输出 `<no_call/>` |
@@ -158,7 +158,10 @@ OOD 按工具名定义。随机预留约 15% 的目标工具名，训练集、�
 
 ### Step 2 · 批量评测
 
-vLLM 默认贪心解码，分别跑 0-shot 和 3-shot。示例固定为训练集中满足长度预算的前几条完整对话，训练前后复用相同 ID。保存原始预测、参考、停止原因和各项布尔指标。汇总按划分和 shot 数分别取平均。
+`evaluate` 只在 `id_test`、`ood_test` 和 `no_call_test` 上做生成评测。旧配置的 `inference.splits` 若含 `validation`，脚本会提示并跳过。vLLM 默认贪心解码，保存原始预测、参考、停止原因和各项布尔指标。汇总按测试集和 shot 数分别取平均。
+
+- 原模型按 `inference.shots` 评测，默认 0-shot 和 3-shot。示例固定为训练集中满足长度预算的前几条完整对话。使用 `run` 时需保留 0-shot 作为对照。
+- 指定 `--model` 加载 LoRA 或全参数 SFT 导出时，只做 0-shot，不读取训练集示例。`--baseline` 仅对比相同测试集的 0-shot 结果。
 
 | 指标 | 定义 |
 | --- | --- |
