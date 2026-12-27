@@ -7,7 +7,7 @@ usage() {
 Usage: ./colab/runtime.sh COMMAND [OPTIONS]
 
   build [--config FILE]    Install with uv, fetch snapshots and prepare splits on CPU
-  pack                     Archive the CPU runtime to mounted Google Drive
+  pack                     Parallel gzip to Drive (TOOLFORGE_PACK_THREADS defaults to nproc)
   restore                  Verify and unpack in a fresh runtime
   check                    Check the restored environment and run tests
   run [--smoke] [--name PREFIX] [--mode lora|full] [--config FILE]
@@ -77,6 +77,11 @@ case "$action" in
         "$python" -u -m toolforge.prepare "$@"
         ;;
     pack)
+        threads=${TOOLFORGE_PACK_THREADS:-$(nproc)}
+        if [[ ! "$threads" =~ ^[1-9][0-9]*$ ]]; then
+            echo "TOOLFORGE_PACK_THREADS must be a positive integer." >&2
+            exit 2
+        fi
         test -f "$rt/data/manifest.json"
         test -d "$(dirname "$drive")" || { echo "Mount Google Drive first." >&2; exit 1; }
         mkdir -p "$drive"
@@ -85,8 +90,13 @@ case "$action" in
             exit 1
         fi
         check_runtime
-        tar -C /content --exclude='__pycache__' --exclude='model/.cache' -cf - toolforge-runtime | gzip -1 > "/content/$archive"
+        echo "[1/3] Compressing with $threads worker(s), reporting uncompressed bytes ..."
+        tar -C /content --exclude='__pycache__' --exclude='model/.cache' \
+            --checkpoint=32768 --checkpoint-action='echo=%T' -cf - toolforge-runtime \
+            | "$python" -m toolforge.compress "$threads" > "/content/$archive"
+        echo "[2/3] Computing SHA-256 ..."
         (cd /content && sha256sum "$archive" > "$archive.sha256")
+        echo "[3/3] Copying $(du -h "/content/$archive" | cut -f1) to $drive ..."
         cp "/content/$archive" "$drive/$archive.partial"
         cp "/content/$archive.sha256" "$drive/"
         mv "$drive/$archive.partial" "$drive/$archive"

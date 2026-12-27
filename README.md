@@ -27,6 +27,8 @@ unset HF_TOKEN
 
 确认 Drive 中的 `toolforge-runtime.tar.gz` 和 `.sha256` 文件同步完成后再切换到 GPU。打包失败时可在同一运行时单独重试 `pack`。
 
+`pack` 默认使用 `nproc` 检测到的 CPU 数并行压缩。优先使用系统中的 `pigz`，缺少时自动使用 Python 标准库的多线程压缩，无需安装依赖。可用 `TOOLFORGE_PACK_THREADS=2 ./colab/runtime.sh pack` 手动指定线程数。终端会定期显示已处理的未压缩数据量，然后提示校验和复制阶段。新旧归档都用原来的 `restore` 命令解包。只同步 Git 代码或更换运行时无需重新打包。
+
 ### 2. GPU 恢复和试跑
 
 建议单卡 A100。新运行时重新挂载 Drive、同步 Git 工作区后，在终端执行以下命令。
