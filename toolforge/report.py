@@ -144,6 +144,14 @@ def training(metrics):
             f"峰值预留 {float(perf['peak_reserved_gib']):.2f} GiB",
         ])
     overview = f'<section><h2>训练性能</h2>{" · ".join(summary)}</section>' if summary else ""
+    if probe := metrics.get("batch_probe"):
+        trials = []
+        for trial in probe["trials"]:
+            peak = trial["estimated_peak_gib"]
+            estimate = "显存不足" if peak is None else f"{float(peak):.2f} GiB"
+            trials.append(f'每批 {int(trial["micro_batch_size"])} 条，{estimate}')
+        overview += (f'<section><h2>LoRA 启动探测</h2>整卡显存目标 {float(probe["target_gib"]):g} GiB'
+                     f'<p>最长样本下的预计峰值（含 CUDA 上下文和优化器状态）</p>{" · ".join(trials)}</section>')
     if mix := metrics.get("training_mix"):
         overview += (f'<section><h2>训练样本</h2>调用工具 {int(mix["positive"]):,} 条'
                      f' · 无可用工具 {int(mix["unavailable"]):,} 条'

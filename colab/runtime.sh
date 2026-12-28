@@ -15,7 +15,7 @@ Usage: ./colab/runtime.sh COMMAND [OPTIONS]
   evaluate --name NAME [--model EXPORT]
                            Evaluate on test sets (zero-shot by default) and save to Drive
   train --name NAME [--micro-batch-size N]
-                           Train and save to Drive, keeping the effective batch fixed
+                           Auto-size LoRA batches by default, train and save to Drive
   report NAME              Render an offline HTML report for a saved stage
   sync NAME                Retry a completed stage's Drive copy
   python ...               Invoke the managed Python interpreter offline

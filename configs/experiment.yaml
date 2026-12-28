@@ -32,7 +32,7 @@ sft:
     direct_qa: 100
     questions: configs/no_call_qa.txt
   epochs: 1
-  train_batch_size: 1
+  train_batch_size: 1  # Fixed batch when auto-sizing is off. The product below stays at 16.
   eval_batch_size: 1
   gradient_accumulation_steps: 16
   group_by_length: true  # Only used when the training micro-batch has multiple examples
@@ -42,6 +42,7 @@ sft:
   warmup_ratio: 0.05
   logging_steps: 5
   lora:
+    target_vram_gib: 20  # Probe at startup. Set null or pass --micro-batch-size to use a fixed size.
     r: 16
     alpha: 32
     dropout: 0.05

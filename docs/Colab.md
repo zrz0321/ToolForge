@@ -67,24 +67,31 @@ cd /content/ToolForge
 
 ### 在单卡 L4 上调整 LoRA 批大小
 
-建议等当前训练完成后再试，避免两个训练进程争用显存。只需要同步代码，无需重建环境或数据集。下面两条命令分别对长样本做显存试跑、启动正式训练。
+`train` 和 `run` 的 LoRA 训练默认以 **20 GiB 整卡峰值显存**为目标，配置项为 [`sft.lora.target_vram_gib`](../configs/experiment.yaml)。每次启动训练时，脚本用本次训练集中最长的样本，逐个测试每批并行 1、2、4、8、16 条。每次探测只做前向和反向计算，不更新权重，结束后清空梯度并恢复随机数状态。
+
+脚本依据 PyTorch 预留峰值、CUDA 上下文等额外占用和 AdamW 状态估计整卡峰值。默认目标范围为 19–21 GiB，同时按显卡总容量预留至少 1.25 GiB 余量。达到目标附近就停止尝试。若下一档超过预算或探测时显存不足，则沿用上一档。最小批次能运行但已超过预算时仍使用 1 条并提示。实际占用随序列长度和显存缓存变化，正式训练仍可能出现显存不足。
+
+等当前训练结束且显卡空闲后，同步 Git 代码即可，无需重新打包。以下两条命令分别执行试跑和正式训练，两次各自探测。
 
 ```bash
-./colab/runtime.sh train --name l4-b2-smoke --mode lora --micro-batch-size 2 --smoke
-./colab/runtime.sh train --name sft-lora-v2 --mode lora --micro-batch-size 2
+./colab/runtime.sh train --name l4-auto-smoke --mode lora --smoke
+./colab/runtime.sh train --name sft-lora-v3 --mode lora
 ```
 
-`--micro-batch-size` 也可传给 `run`，只影响 SFT 训练。正式训练按 YAML 中的 `train_batch_size × gradient_accumulation_steps` 保持每次更新的样本数，参数必须是该乘积的正整数因数。学习率、验证批大小和 vLLM 推理批大小保持原值。
+终端的 `LoRA batch probe` 显示每档估计峰值和最终选择。`config.yaml` 的 `sft.batch_probe`、`metrics.json` 的 `batch_probe` 和 `report.html` 均记录探测结果。正式训练按 YAML 中的 `train_batch_size × gradient_accumulation_steps` 保持每次更新的样本数。学习率、验证批大小和 vLLM 推理设置保持原值。
 
 | 单次并行样本数 | 梯度累积次数 | 每次更新样本数 | 每轮 2,000 条的更新步数 |
 | ---: | ---: | ---: | ---: |
-| 1（原配置） | 16 | 16 | 125 |
-| 2（建议先测试） | 8 | 16 | 125 |
-| 4（显存充足时再测试） | 4 | 16 | 125 |
+| 1 | 16 | 16 | 125 |
+| 2 | 8 | 16 | 125 |
+| 4 | 4 | 16 | 125 |
+| 8 | 2 | 16 | 125 |
+| 16 | 1 | 16 | 125 |
 
+- 给 `train` 或 `run` 传入 `--micro-batch-size 1` 可沿用原先的 `1 × 16`。手动指定批大小会跳过探测，必须选每次更新样本数的正整数因数。配置项设为 `null`、旧配置没有该项或使用全参数训练时，默认沿用 YAML 指定的固定批大小。
 - 训练批大小大于 1 时，默认开启 `sft.group_by_length`，将长度相近的样本分组以减少补齐。这会改变样本顺序。只想比较批大小时可设为 `false`，不同批处理方式仍可能有数值差异。
 - `--smoke` 关闭梯度累积，只更新两步。批大小大于 1 时选取训练集中最长的两个批次，验证仍取前 4 条。试跑用于检查显存，无法保证正式训练一定不会显存不足，也不适合用来比较吞吐量。
-- 比较同一 GPU、同一数据集和相同轮数下的正式训练。查看 `metrics.json` 的 `train.train_samples_per_second`、`train.train_runtime` 和 `performance`，也可直接打开 `report.html`。峰值显存覆盖训练及验证，按 PyTorch 分配和预留量分别统计，单位为 GiB。它们与 `nvidia-smi` 的整卡占用口径不同。
+- 比较同一 GPU、同一数据集和相同轮数下的正式训练。查看 `metrics.json` 的 `train.train_samples_per_second`、`train.train_runtime` 和 `performance`，也可直接打开 `report.html`。PyTorch 峰值显存覆盖训练及验证，排除启动探测，按分配和预留量分别统计，单位为 GiB。它们与 `nvidia-smi` 的整卡占用口径不同。
 
 ### 实时进度和离线图表
 
