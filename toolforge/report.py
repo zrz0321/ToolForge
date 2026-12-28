@@ -131,10 +131,16 @@ def training(metrics):
     stats = metrics.get("train", {})
     perf = metrics.get("performance")
     summary = []
-    if "train_samples_per_second" in stats:
+    resumed = metrics.get("resumed_from")
+    if resumed:
+        summary.append(f"从第 {int(resumed['step']):,} 步恢复")
+        if perf and "resumed_samples_per_second" in perf:
+            summary.append(f"续跑吞吐量 {float(perf['resumed_samples_per_second']):.2f} 条/秒")
+    elif "train_samples_per_second" in stats:
         summary.append(f"吞吐量 {float(stats['train_samples_per_second']):.2f} 条/秒")
     if "train_runtime" in stats:
-        summary.append(f"总耗时 {float(stats['train_runtime']):.1f} 秒")
+        duration = "续跑耗时" if resumed else "总耗时"
+        summary.append(f"{duration} {float(stats['train_runtime']):.1f} 秒")
     if perf:
         summary.extend([
             escape(perf["gpu"]),

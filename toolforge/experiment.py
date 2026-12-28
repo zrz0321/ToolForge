@@ -1,4 +1,4 @@
-"""Run baseline, warm-up SFT and re-evaluation in separate GPU processes."""
+"""Run baseline, SFT and re-evaluation in separate GPU processes."""
 
 import argparse
 import subprocess
@@ -80,7 +80,7 @@ def main():
     run = commands.add_parser("run", description=__doc__)
     run.add_argument("--name", help="Experiment prefix (default: UTC timestamp)")
     run.add_argument("--mode", choices=["lora", "full"], help="Override sft.mode in YAML")
-    run.add_argument("--train-data", help="Use a prepared Step 4 stage, e.g. step4-10k")
+    run.add_argument("--train-data", help="Use step4-all for the full dataset (omit for Step 3)")
     run.add_argument("--warm-start", action="store_true", help="Load v2 LoRA and train only the added rows")
     run.add_argument("--micro-batch-size", type=int, help="Set a fixed training batch and bypass LoRA memory probing")
     run.add_argument("--config", default=ROOT / "configs/experiment.yaml", help="YAML configuration")

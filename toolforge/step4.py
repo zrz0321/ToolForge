@@ -1,4 +1,4 @@
-"""Prepare a separate, nested Step 4 training set from the archived xLAM snapshot."""
+"""Build the full Step 4 training set from the archived xLAM snapshot."""
 
 import hashlib
 import json
@@ -168,10 +168,12 @@ def validate(rows, splits, tests, held_out):
     return len(targets)
 
 
-def prepare(config, name, use_all=False, audit=False):
+def prepare(config, name, use_all=True, audit=False):
     from transformers import AutoTokenizer
 
     if not audit:
+        if not use_all and name == "step4-all":
+            raise ValueError("The step4-all stage is reserved for the complete dataset")
         common.check_new_run(name)
     splits, tests, warmup, hashes = baseline(config)
     manifest = read_json(common.DATA / "manifest.json")
@@ -188,7 +190,7 @@ def prepare(config, name, use_all=False, audit=False):
     pool, blocked, stats = inventory(source, splits, tests, warmup, held_out, features, limits)
     if audit:
         return
-    if stats["available_total"] < PILOT_SIZE:
+    if not use_all and stats["available_total"] < PILOT_SIZE:
         raise ValueError(f"Insufficient eligible examples for {PILOT_SIZE} rows")
     random.Random(config["seed"]).shuffle(pool)
     if not use_all:
@@ -196,6 +198,9 @@ def prepare(config, name, use_all=False, audit=False):
     questions, qa = select_questions(len(pool) // 20, blocked, config["seed"], config["step4"]["qa_sources"])
     rows = extend(warmup, pool, questions, config["seed"],
                   lambda row: len(features(row)["input_ids"]) <= limits["max_length"])
+    if len(rows) != (stats["available_total"] if use_all else PILOT_SIZE):
+        raise ValueError("Incomplete Step 4 training set")
+    print(f"{name}: {len(rows):,} training examples", flush=True)
     stats["target_tools"] = validate(rows, splits, tests, held_out)
     stats["mix"] = describe_mix(rows)
     stats["new_qa_topics"] = dict(Counter(q["topic"] for q in questions))
@@ -203,7 +208,7 @@ def prepare(config, name, use_all=False, audit=False):
     pilot = hashlib.sha256()
     for row in rows[:PILOT_SIZE]:
         pilot.update((compact(row) + "\n").encode("utf-8"))
-    print(f"First {PILOT_SIZE} rows: {pilot.hexdigest()}", flush=True)
+    print(f"First {min(PILOT_SIZE, len(rows))} rows: {pilot.hexdigest()}", flush=True)
     path = common.new_run(name, config)
     train_file = path / "train.jsonl"
     with train_file.open("w", encoding="utf-8") as stream:
@@ -222,7 +227,7 @@ def prepare(config, name, use_all=False, audit=False):
     common.finish_run(path)
 
 
-def load_training(config, name, warm_start):
+def load_training(config, name, warm_start=False):
     path = completed(name)
     manifest_path = path / "training_manifest.json"
     meta = read_json(manifest_path)
@@ -235,8 +240,12 @@ def load_training(config, name, warm_start):
     rows = read_rows(train_file)
     if len(rows) != meta["count"] or rows[:len(warmup)] != warmup:
         raise ValueError("Step 4 data is missing the original v2 prefix")
+    full_dataset = len(rows) == meta["stats"]["available_total"]
+    if name == "step4-all" and not full_dataset:
+        raise ValueError("Expected all eligible training examples in step4-all")
     validate(rows, splits, tests, set(read_json(common.DATA / "manifest.json")["stats"]["reserved_tool_names"]))
     details = {"name": name, "manifest_sha256": digest(manifest_path), "warm_start": warm_start,
+               "full_dataset": full_dataset and not warm_start,
                "sha256": meta["sha256"], "pilot_sha256": meta["pilot_sha256"]}
     adapter = None
     if warm_start:
@@ -256,13 +265,16 @@ def load_training(config, name, warm_start):
 
 def main():
     cli = common.parser(__doc__)
-    cli.add_argument("--name", help="Output stage name (default: step4-10k or step4-all)")
-    cli.add_argument("--all", action="store_true", help="Include all eligible xLAM rows after the 10k prefix")
+    cli.add_argument("--name", help="Output stage name (default: step4-all)")
+    size = cli.add_mutually_exclusive_group()
+    size.add_argument("--all", action="store_true", dest="use_all", help="Include all eligible rows (default)")
+    size.add_argument("--pilot", action="store_false", dest="use_all", help="Reproduce only the 10k data sample")
+    cli.set_defaults(use_all=True)
     cli.add_argument("--audit-only", action="store_true", help="Count xLAM rows without fetching QA or writing files")
     args = cli.parse_args()
-    name = args.name or ("step4-all" if args.all else "step4-10k")
+    name = args.name or ("step4-all" if args.use_all else "step4-10k")
     try:
-        prepare(common.load_config(args.config), name, args.all, args.audit_only)
+        prepare(common.load_config(args.config), name, args.use_all, args.audit_only)
     except (ValueError, OSError) as error:
         cli.error(str(error))
 

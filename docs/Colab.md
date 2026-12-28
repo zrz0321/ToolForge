@@ -1,6 +1,8 @@
 # ToolForge · Colab 运行指南
 
-[项目计划](ToolForge.md) 的 Step 1–3。在 Google Colab 上准备 xLAM、评测 Qwen3-1.7B、做一次小规模 SFT，再用相同的样本和提示模板复测。代码用 Git 同步，运行环境和实验产物通过个人 Google Drive 保存。
+本文介绍[项目计划](ToolForge.md) 的 Step 1–3。在 Google Colab 上准备 xLAM、评测 Qwen3-1.7B、做一次小规模 SFT，再用相同的样本和提示模板复测。代码用 Git 同步，运行环境和实验产物通过个人 Google Drive 保存。
+
+已有 Step 3 归档时直接按 [Step 4 全量训练指南](Step4.md) 构建 `step4-all`，再从原始模型训练一轮。下面的预热命令仅用于复现 Step 3，预热权重留给后续 GRPO。
 
 ## 从 Colab 终端运行
 
@@ -49,7 +51,7 @@ cd /content/ToolForge
 
 `restore` 兼容旧的 `.tar.gz` 和 `.sha256` 文件，只需在新运行时执行一次。恢复进度达到 100% 后还会执行环境检查和测试，请等命令成功结束再启动实验。已有环境可用 `./colab/runtime.sh check` 检查。试跑每个划分取 2 条，训练更新 2 步，验证取 4 条。试跑分数仅用于检查流程。
 
-### 3. 正式实验
+### 3. Step 3 预热实验
 
 ```bash
 ./colab/runtime.sh run --name warmup --mode lora
@@ -67,7 +69,7 @@ cd /content/ToolForge
 
 ### 在单卡 L4 上调整 LoRA 批大小
 
-`train` 和 `run` 的 LoRA 训练默认以 **20 GiB 整卡峰值显存**为目标，配置项为 [`sft.lora.target_vram_gib`](../configs/experiment.yaml)。每次启动训练时，脚本用本次训练集中最长的样本，逐个测试每批并行 1、2、4、8、16 条。每次探测只做前向和反向计算，不更新权重，结束后清空梯度并恢复随机数状态。
+`train` 和 `run` 的 LoRA 训练默认以 **20 GiB 整卡峰值显存**为目标，配置项为 [`sft.lora.target_vram_gib`](../configs/experiment.yaml)。首次启动训练时，脚本用本次训练集中最长的样本，逐个测试每批并行 1、2、4、8、16 条。每次探测只做前向和反向计算，不更新权重，结束后清空梯度并恢复随机数状态。
 
 脚本依据 PyTorch 预留峰值、CUDA 上下文等额外占用和 AdamW 状态估计整卡峰值。默认目标范围为 19–21 GiB，同时按显卡总容量预留至少 1.25 GiB 余量。达到目标附近就停止尝试。若下一档超过预算或探测时显存不足，则沿用上一档。最小批次能运行但已超过预算时仍使用 1 条并提示。实际占用随序列长度和显存缓存变化，正式训练仍可能出现显存不足。
 
@@ -75,7 +77,7 @@ cd /content/ToolForge
 
 ```bash
 ./colab/runtime.sh train --name l4-auto-smoke --mode lora --smoke
-./colab/runtime.sh train --name sft-lora-v3 --mode lora
+./colab/runtime.sh train --name l4-auto-warmup --mode lora
 ```
 
 终端的 `LoRA batch probe` 显示每档估计峰值和最终选择。`config.yaml` 的 `sft.batch_probe`、`metrics.json` 的 `batch_probe` 和 `report.html` 均记录探测结果。正式训练按 YAML 中的 `train_batch_size × gradient_accumulation_steps` 保持每次更新的样本数。学习率、验证批大小和 vLLM 推理设置保持原值。
@@ -127,7 +129,7 @@ cd /content/ToolForge
 - 本地输出位于 `/content/toolforge-runs/<阶段名>`，成功后复制到 `$TOOLFORGE_DRIVE/runs/<阶段名>`，默认对应 `MyDrive/ToolForge/runs/`。看到 `Saved to` 后可核对目标目录。
 - 如果 Drive 复制失败，流水线会停止，本地结果保留。在当前运行时修复挂载或空间问题后，执行 `./colab/runtime.sh sync warmup01` 重试该阶段的复制，然后按需运行下一条命令。只有存在 `_SUCCESS` 标记的完整阶段可以重试。
 - 更换运行时后，可将先前的基线和训练目录从 Drive 复制回 `/content/toolforge-runs/`，只运行复测。脚本会核对数据清单、协议、依赖锁和对应测试集的样本数。旧基线中的验证集和 few-shot 结果不影响 0-shot 对比。只有进行 few-shot 对比时才核对示例 ID。
-- 训练结束才导出最终权重，训练途中断开仍会丢失当前阶段的进度。此前已保存的阶段不受影响。
+- Step 3 在训练结束时导出最终权重，中断后需重跑训练。Step 4 全量 LoRA 默认每 100 步自动保存训练状态，参见 [Drive 检查点恢复](Step4.md#44--中断后从本轮检查点继续)。
 
 ### 环境如何保存
 

@@ -82,13 +82,9 @@ What is the weather in Shanghai?
 | OOD Test               | 500          |
 | No-call Test           | 200          |
 
-### Step 3: 预热 SFT
+### Step 3 · 为 GRPO 做预热 SFT
 
-不实用全量数据集，使用少量数据，进行全参数 SFT/部分参数 LoRA，让其学会工具调用
-
-Loss 先采用逐 token CE loss.
-
-格式正确性，是否学会工具在少量预热后能否被掌握
+用 2,000 条样本进行 LoRA 训练，以逐 token 交叉熵监督工具调用和拒绝调用的格式。保留 LoRA-v2 适配器，供后续 GRPO 初始化策略模型。
 
 ### RESULTS
 
@@ -100,4 +96,4 @@ Loss 先采用逐 token CE loss.
 
 ### Step 4 · 全量数据 SFT
 
-固定 Step 3 的评测集与 OOD 预留工具，逐步扩大 LoRA 训练数据量。以 v2 为基线，比较逐字符匹配、参数差异、No-call 能力及训练成本。
+从原始 Qwen3-1.7B 新建 LoRA，在全部可用训练数据上训练一轮。沿用 Step 3 的测试集和 OOD 预留工具，只做零样本评测。以逐字符匹配为主指标，另记录两类 No-call 正确率、误拒率、参数差异及训练成本。

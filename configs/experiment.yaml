@@ -48,12 +48,13 @@ sft:
     dropout: 0.05
     target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 step4:
-  warmup_run: sft-lora-v2
+  warmup_run: sft-lora-v2  # Recover the original 2,000 examples. Start Step 4 with a fresh LoRA.
   evaluation_run: eval-lora-v2
-  # Use a pinned HF revision or null to disable a source. Only prepare-step4 fetches these.
+  checkpoint_steps: 100  # Full-dataset LoRA only. Keep the latest two saves in Drive. 0 disables.
+  # Pinned to the step4-10k manifest. Set a source to null to disable it for new builds.
   qa_sources:
-    dolly: main      # CC BY-SA 3.0
-    no_robots: main  # CC BY-NC 4.0 (noncommercial)
+    dolly: "bdd27f4d94b9c1f951818a7da7fd7aeea5dbff1a"      # CC BY-SA 3.0
+    no_robots: "e6f9a4ac5c37faeb744ba9ecf0473184d7f8105b"  # CC BY-NC 4.0 (noncommercial)
     ultrachat: main  # MIT, only if the two primary sources fall short
 wandb:
   project: ToolForge

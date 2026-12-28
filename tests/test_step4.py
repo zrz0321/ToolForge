@@ -1,5 +1,6 @@
 """Exercise the CPU data builder and the two GPU data paths with synthetic records."""
 
+import copy
 import io
 import json
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from toolforge import common, qa_pool, step4, train
+from toolforge import checkpoints, common, qa_pool, step4, train
 from toolforge.no_call import no_call_test_rows, test_fingerprint
 from toolforge.protocol import compact
 from toolforge.training_data import mix_rows
@@ -175,15 +176,17 @@ class Step4Tests(unittest.TestCase):
 
     def test_nested_runs_and_warm_start_from_drive(self):
         before = common.digest(self.manifest)
-        step4.prepare(self.cfg, "pilot")
-        step4.prepare(self.cfg, "all", use_all=True)
+        step4.prepare(self.cfg, "pilot", use_all=False)
+        step4.prepare(self.cfg, "all")
         self.assertEqual(common.digest(self.manifest), before)
         # Simulate switching from CPU to GPU and losing the local runs.
         with patch.object(common, "RUNS", self.runs.parent / "other-runtime"):
             cold, adapter = step4.load_training(self.cfg, "pilot", False)
             self.assertIsNone(adapter)
+            self.assertFalse(self.cfg["sft"]["training_data"]["full_dataset"])
             warm, adapter = step4.load_training(self.cfg, "pilot", True)
             full, _ = step4.load_training(self.cfg, "all", False)
+            self.assertTrue(self.cfg["sft"]["training_data"]["full_dataset"])
             self.assertEqual(adapter, self.drive / "runs/v2/export")
             self.assertEqual(len(full), 10100)
             self.assertEqual(full[:10000], cold)
@@ -203,15 +206,26 @@ class Step4Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum"):
                 step4.load_training(self.cfg, "pilot", True)
 
-    def test_warm_adapter_is_trainable_and_never_wrapped_twice(self):
+    def test_prepare_defaults_to_all_and_keeps_explicit_all(self):
+        for flags, name, use_all in [([], "step4-all", True), (["--all"], "step4-all", True),
+                                     (["--pilot"], "step4-10k", False)]:
+            with patch.object(sys, "argv", ["prepare-step4", *flags]), \
+                    patch.object(common, "load_config", return_value=self.cfg), patch.object(step4, "prepare") as build:
+                step4.main()
+                build.assert_called_once_with(self.cfg, name, use_all, False)
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            step4.prepare(self.cfg, "step4-all", use_all=False)
+
+    def mock_training(self, *args):
         self.cfg["sft"].update(mode="lora", train_batch_size=1, gradient_accumulation_steps=16,
                                 learning_rate={"lora": 0.0002}, warmup_ratio=0.05, epochs=1,
                                 eval_batch_size=1, logging_steps=5)
         self.cfg["sft"]["lora"]["target_vram_gib"] = 20
+        self.cfg["step4"]["checkpoint_steps"] = 100
         self.cfg["wandb"] = {"mode": "disabled"}
-        step4.prepare(self.cfg, "pilot")
         modules = {m: MagicMock() for m in ("torch", "peft", "transformers", "datasets", "trl",
                                             "transformers.trainer_callback")}
+        modules["transformers"].TrainerCallback = object
         modules["datasets"].Dataset.from_list.side_effect = list
         modules["transformers"].AutoTokenizer.from_pretrained.return_value.encode.side_effect = (
             lambda text, **kw: list(text))
@@ -224,17 +238,66 @@ class Step4Tests(unittest.TestCase):
             return {"labels": labels}
 
         trainer.data_collator.side_effect = collate
-        trainer.train.return_value.metrics = {}
+        trainer.train.return_value.metrics = {"train_runtime": 1000, "train_samples_per_second": 10.1}
         trainer.state.log_history = []
         cuda = modules["torch"].cuda
+        cuda.is_bf16_supported.return_value = True
         cuda.get_device_name.return_value = "L4"
         cuda.max_memory_reserved.return_value = cuda.max_memory_allocated.return_value = 100
-        args = ["train", "--name", "smoke", "--train-data", "pilot", "--warm-start", "--smoke"]
-        with patch.dict(sys.modules, modules), patch.object(sys, "argv", args), \
-                patch.object(train, "load_config", return_value=self.cfg), patch.object(train, "training_progress"), \
+        with patch.dict(sys.modules, modules), patch.object(sys, "argv", ["train", *args]), \
+                patch.object(train, "load_config", return_value=copy.deepcopy(self.cfg)), \
                 patch.object(train, "probe_lora_batch", return_value=(2, [])) as probe, \
                 patch.object(train, "sft_features", return_value={"input_ids": [1, 2], "completion_mask": [0, 1]}):
             train.main()
+        return modules, probe
+
+    def test_full_dataset_starts_from_base_and_can_resume_its_own_checkpoint(self):
+        step4.prepare(self.cfg, "step4-all")
+        args = ["--train-data", "step4-all"]
+        modules, probe = self.mock_training("--name", "v3", *args)
+        modules["peft"].PeftModel.from_pretrained.assert_not_called()
+        modules["peft"].get_peft_model.assert_called_once()
+        self.assertEqual(len(probe.call_args.args[1]), 10100)
+        trainer = modules["trl"].SFTTrainer
+        self.assertEqual(len(trainer.call_args.kwargs["train_dataset"]), 10100)
+        trainer.return_value.train.assert_called_once_with()
+        opts = modules["trl"].SFTConfig.call_args.kwargs
+        self.assertEqual(opts["save_strategy"], "steps")
+        self.assertEqual(opts["save_steps"], 100)
+        self.assertFalse(opts["save_only_model"])
+        self.assertEqual(opts["max_steps"], 632)
+        self.assertEqual(opts["warmup_ratio"], 0.05)
+        metrics = common.read_json(self.drive / "runs/v3/metrics.json")
+        self.assertEqual(metrics["training_mix"], {"positive": 9090, "unavailable": 505, "direct_qa": 505})
+        self.assertFalse(metrics["training_data"]["warm_start"])
+
+        # Exercise the real Drive callback with synthetic files from the mock Trainer.
+        src = Path(opts["output_dir"]) / "checkpoint-100"
+        src.mkdir(parents=True)
+        for filename in checkpoints.FILES:
+            (src / filename).write_bytes(b"test")
+        common.write_json(src / "trainer_state.json", {"global_step": 100})
+        callback = trainer.call_args.kwargs["callbacks"][-1]
+        state = SimpleNamespace(is_world_process_zero=True, global_step=100, max_steps=632)
+        callback.on_save(SimpleNamespace(**opts), state, None)
+        with patch.object(common, "RUNS", self.runs.parent / "new-runtime"):
+            restored, probe = self.mock_training("--name", "resumed", *args, "--resume-from", "v3")
+        probe.assert_not_called()
+        opts = restored["trl"].SFTConfig.call_args.kwargs
+        self.assertEqual((opts["per_device_train_batch_size"], opts["gradient_accumulation_steps"]), (2, 8))
+        call = restored["trl"].SFTTrainer.return_value.train.call_args
+        local = Path(call.kwargs["resume_from_checkpoint"])
+        self.assertEqual((local / "optimizer.pt").read_bytes(), b"test")
+        self.assertEqual(common.read_json(local / "trainer_state.json")["global_step"], 100)
+        self.assertFalse((self.drive / "runs/resumed/resume-100").exists())
+        report = (self.drive / "runs/resumed/report.html").read_text()
+        self.assertIn("续跑吞吐量 8.50 条/秒", report)
+        self.assertIn("续跑耗时 1000.0 秒", report)
+
+    def test_warm_adapter_is_trainable_and_never_wrapped_twice(self):
+        step4.prepare(self.cfg, "pilot", use_all=False)
+        modules, probe = self.mock_training("--name", "smoke", "--train-data", "pilot", "--warm-start", "--smoke")
+        self.assertEqual(modules["trl"].SFTConfig.call_args.kwargs["save_strategy"], "no")
         loader = modules["peft"].PeftModel.from_pretrained
         self.assertTrue(loader.call_args.kwargs["is_trainable"])
         self.assertEqual(loader.call_args.args[1], str(self.drive / "runs/v2/export"))

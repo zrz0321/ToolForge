@@ -1,8 +1,9 @@
-"""Warm-up SFT with TRL's completion-only token cross-entropy."""
+"""Train from the base model with TRL's completion-only token cross-entropy."""
 
 import heapq
 from itertools import islice
 
+from . import checkpoints
 from .batch_probe import memory_target, probe_lora_batch
 from .common import (
     MODEL, check_new_run, finish_run, load_config, load_split, new_run, parser, start_wandb, write_json,
@@ -66,7 +67,7 @@ def training_progress(validation_batches):
 
         def on_train_begin(self, args, state, control, **kwargs):
             if state.is_world_process_zero:
-                self.train = Progress("Train", state.max_steps, "step")
+                self.train = Progress("Train", state.max_steps, "step", initial=state.global_step)
 
         def on_step_end(self, args, state, control, **kwargs):
             # Trainer's global_step counts optimizer updates, including gradient accumulation.
@@ -109,8 +110,9 @@ def main():
     cli = parser(__doc__)
     cli.add_argument("--name", required=True)
     cli.add_argument("--mode", choices=["lora", "full"], help="Override YAML training mode")
-    cli.add_argument("--train-data", help="Use a prepared Step 4 stage, e.g. step4-10k")
+    cli.add_argument("--train-data", help="Use step4-all for the full dataset (omit for Step 3)")
     cli.add_argument("--warm-start", action="store_true", help="Load v2 LoRA and train only the added rows")
+    cli.add_argument("--resume-from", help="Resume full-dataset LoRA from a trusted Drive run name")
     cli.add_argument("--micro-batch-size", type=int, help="Set a fixed training batch and bypass LoRA memory probing")
     cli.add_argument("--smoke", action="store_true", help="Two updates without accumulation, using long samples for larger batches")
     args = cli.parse_args()
@@ -122,10 +124,15 @@ def main():
         cli.error("Expected lora or full")
     if args.warm_start and (not args.train_data or mode != "lora"):
         cli.error("--warm-start requires --train-data and LoRA training")
+    if args.resume_from and (not args.train_data or mode != "lora" or args.warm_start
+                             or args.smoke or args.micro_batch_size is not None):
+        cli.error("--resume-from requires a full Step 4 LoRA run and restores its own batch size")
     try:
         target = memory_target(settings, mode, args.micro_batch_size)
         plan = batch_settings(settings, args.micro_batch_size, args.smoke)
-        check_new_run(args.name)
+        output = check_new_run(args.name)
+        if args.resume_from != args.name and checkpoints.snapshots(args.name):
+            cli.error(f"Drive checkpoints exist. Use --resume-from {args.name} or choose a new name")
     except (ValueError, OSError) as error:
         cli.error(str(error))
 
@@ -147,6 +154,27 @@ def main():
         rows, warm_adapter = load_training(config, args.train_data, args.warm_start)
     else:
         rows, warm_adapter = training_rows(config, tokenizer), None
+    full_dataset = bool(args.train_data) and settings["training_data"]["full_dataset"] and not args.smoke
+    interval = config["step4"].get("checkpoint_steps", 0) if full_dataset and mode == "lora" else 0
+    if type(interval) is not int or interval < 0:
+        cli.error("step4.checkpoint_steps must be a non-negative integer")
+    if args.resume_from and not interval:
+        cli.error("--resume-from requires all Step 4 data and a positive step4.checkpoint_steps")
+    resume = None
+    trainer_dir = output
+    if interval:
+        # Keep the Trainer's local copies out of the final Drive results upload.
+        trainer_dir = output.parent / ".checkpoints" / args.name
+        trainer_dir.mkdir(parents=True, exist_ok=True)
+        spec = checkpoints.training_spec(config, bf16)
+        if args.resume_from:
+            try:
+                resume, step, size = checkpoints.restore(args.resume_from, trainer_dir, spec)
+                plan = batch_settings(settings, size)
+            except (ValueError, OSError) as error:
+                cli.error(str(error))
+            target = None
+            settings["resumed_from"] = {"name": args.resume_from, "step": step}
     records, selected = encode_rows(rows, tokenizer, settings["max_length"],
                                     args.smoke and target is None, plan["train_batch_size"])
     del rows
@@ -168,10 +196,10 @@ def main():
                 task_type="CAUSAL_LM", r=lora["r"], lora_alpha=lora["alpha"],
                 lora_dropout=lora["dropout"], target_modules=lora["target_modules"], bias="none",
             )
+        if adapter is not None and (target is not None or resume):
+            model = get_peft_model(model, adapter)
+            adapter = None  # The trainer receives the already-wrapped model.
         if target is not None:
-            if adapter is not None:
-                model = get_peft_model(model, adapter)
-                adapter = None  # The trainer receives the already-wrapped model used for probing.
             effective = settings["train_batch_size"] * settings["gradient_accumulation_steps"]
             size, trials = probe_lora_batch(model, records, effective, target, dtype, smoke=args.smoke)
             plan = batch_settings(settings, size, args.smoke)
@@ -199,28 +227,39 @@ def main():
     print(f"{torch.cuda.get_device_name()}: {micro} examples x {accumulation} accumulation steps "
           f"= {micro * accumulation} examples/update, group_by_length={settings['group_by_length']}", flush=True)
 
+    batch_size = settings["eval_batch_size"]
+    callbacks = [training_progress((len(validation) + batch_size - 1) // batch_size)]
+    saving = {"save_strategy": "no"}
+    if interval:
+        saving = dict(save_strategy="steps", save_steps=interval, save_total_limit=2, save_only_model=False)
+        callbacks.append(checkpoints.drive_callback(args.name, spec, micro))
+        print(f"Drive checkpoints every {interval} steps in {checkpoints.directory(args.name)}", flush=True)
+    # Include the last, partial optimizer batch in the single full-data epoch.
+    max_steps = 2 if args.smoke else -1
+    if full_dataset and settings["epochs"] == 1:
+        effective = micro * accumulation
+        max_steps = (len(train) + effective - 1) // effective
     run = start_wandb(config, path, "sft")
     training_args = SFTConfig(
-        output_dir=str(path), run_name=path.name,
+        output_dir=str(trainer_dir), run_name=path.name,
         seed=config["seed"], data_seed=config["seed"],
         max_length=settings["max_length"], completion_only_loss=True,
         dataset_kwargs={"skip_prepare_dataset": True}, packing=False,
         learning_rate=float(settings["learning_rate"][mode]), warmup_ratio=settings["warmup_ratio"],
-        num_train_epochs=settings["epochs"], max_steps=2 if args.smoke else -1,
+        num_train_epochs=settings["epochs"], max_steps=max_steps,
         per_device_train_batch_size=micro, group_by_length=settings["group_by_length"],
         per_device_eval_batch_size=settings["eval_batch_size"],
         gradient_accumulation_steps=accumulation,
         gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
         bf16=bf16, fp16=not bf16,
         logging_steps=1 if args.smoke else settings["logging_steps"], disable_tqdm=True,
-        eval_strategy="epoch", prediction_loss_only=True, save_strategy="no",
+        eval_strategy="epoch", prediction_loss_only=True, **saving,
         report_to=["wandb"] if run else [],
     )
-    batch_size = settings["eval_batch_size"]
     trainer = SFTTrainer(
         model=model, args=training_args, train_dataset=train, eval_dataset=validation,
         processing_class=tokenizer, peft_config=adapter,
-        callbacks=[training_progress((len(validation) + batch_size - 1) // batch_size)],
+        callbacks=callbacks,
     )
     # Only replace the console printer. Trainer history and W&B logging stay active.
     trainer.remove_callback(PrinterCallback)
@@ -233,7 +272,7 @@ def main():
             raise RuntimeError("SFT labels do not match the completion mask")
 
     torch.cuda.reset_peak_memory_stats()
-    result = trainer.train()
+    result = trainer.train(resume_from_checkpoint=str(resume)) if resume else trainer.train()
     performance = {
         "gpu": torch.cuda.get_device_name(),
         "peak_allocated_gib": torch.cuda.max_memory_allocated() / 2**30,
@@ -244,7 +283,12 @@ def main():
     }
     if target is not None:
         performance["target_vram_gib"] = target
-    if "train_samples_per_second" in result.metrics:
+    # Trainer times only this process but may count samples from before the restart.
+    if resume and settings["epochs"] == 1 and result.metrics.get("train_runtime"):
+        elapsed = result.metrics["train_runtime"]
+        performance["resumed_samples_per_second"] = (len(train) - step * micro * accumulation) / elapsed
+        print(f"Resumed throughput {performance['resumed_samples_per_second']:.2f} samples/s", flush=True)
+    elif not resume and "train_samples_per_second" in result.metrics:
         print(f"Throughput {result.metrics['train_samples_per_second']:.2f} samples/s", flush=True)
     print(f"PyTorch peak allocated {performance['peak_allocated_gib']:.2f} GiB, "
           f"peak reserved {performance['peak_reserved_gib']:.2f} GiB", flush=True)
@@ -260,6 +304,8 @@ def main():
         metrics["batch_probe"] = settings["batch_probe"]
     if args.train_data:
         metrics["training_data"] = settings["training_data"]
+    if resume:
+        metrics["resumed_from"] = settings["resumed_from"]
     write_json(path / "metrics.json", metrics)
     if run:
         run.summary.update(performance)

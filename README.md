@@ -1,8 +1,8 @@
 # ToolForge
 
-## 当前进度 · Step 4 数据构建与 10k 对照实验
+## 当前进度 · Step 4 待构建全量数据并训练
 
-LoRA-v2 用 200 条 No-call 样本替换等量正样本。新版 No-call 测试的逐字符匹配从 0/200 提高到 200/200，ID 与 OOD 合计从 787/1,000 变为 785/1,000。后续实验以 v2 为对照。
+Colab CPU 盘点得到 **33,969 条**可用样本。Step 4 从原始 Qwen3-1.7B 新建 LoRA，直接训练一轮。已生成的 10k 数据只用于抽查。Step 3 的 LoRA-v2 适配器留给后续 GRPO。
 
 - [x] Step 1 · 整理 xLAM 数据，构造 Qwen3 工具调用对话模板
 - [x] Step 2 · 使用 vLLM 完成原始模型的 0-shot 和 3-shot 基线评测
@@ -13,35 +13,35 @@ LoRA-v2 用 200 条 No-call 样本替换等量正样本。新版 No-call 测试�
   - [x] v2 使用 1,800 条正样本、100 条无可用工具样本和 100 条无需工具的问答
   - [x] 用新版 No-call 测试集复测原模型和 v1，完成三组对照
   - [x] [分析 v2 的 195 条工具序列匹配但逐字符不匹配的样本](docs/Step3.md)
-- [ ] Step 4 · [全量数据 LoRA 实验计划](docs/Step4.md)
-  - [x] 实现固定评测集的训练池扩展、公开问答筛选和 v2 适配器继续训练
-  - [ ] 在 Colab CPU 上盘点可用训练量，构建 10k 并抽查新增问答
-  - [ ] 对照直接训练 10k 和从 v2 继续训练 8k
-  - [ ] 在 Colab 验证 Drive 检查点恢复
-  - [ ] 完成规模对照和 0-shot 复测
+- [ ] Step 4 · [全量数据 LoRA SFT](docs/Step4.md)
+  - [x] 固定评测集，盘点训练池，构建 10k 样本并抽查公开问答
+  - [x] 实现全量训练的 Drive 检查点保存与恢复，通过本地模拟测试
+  - [ ] 在 Colab CPU 上生成 `step4-all` 并保存至 Drive
+  - [ ] 在 Colab GPU 上训练 `sft-lora-v3`，确认检查点写入
+  - [ ] 完成 `eval-lora-v3` 的 1,200 条零样本评测
 
 ### 如何进行实验
 
-已有 Step 3 归档、`sft-lora-v2` 和 `eval-lora-v2` 的实验，在 Colab CPU 挂载 Drive 并同步代码后执行以下命令。默认启用限非商业用途的 No Robots。数据来源、抽查和 GPU 命令见 [Step 4 操作指南](docs/Step4.md)。
+每次更换 Colab 运行时后，先挂载 Drive、用 Git 同步代码，再执行一次 `restore`。已经恢复的运行时跳过这一步。沿用 Step 3 归档，首次搭建环境见 [Colab 运行指南](docs/Colab.md)。
+
+在 CPU 上构建全量数据。保留 Drive 中的 `sft-lora-v2` 和 `eval-lora-v2`，用于还原前 2,000 条训练记录及核验测试集。默认使用的 No Robots 仅限非商业用途。
 
 ```bash
 cd /content/ToolForge
-./colab/runtime.sh restore                  # 仅新运行时需要
-./colab/runtime.sh prepare-step4            # 生成 10k 并自动保存到 Drive
+./colab/runtime.sh restore
+./colab/runtime.sh prepare-step4 --all
 ```
 
-首次运行时，按 [Colab 运行指南](docs/Colab.md) 在 CPU 上构建环境并打包到 Google Drive。下列命令用于 Step 3 的 2,000 条预热实验。
-
-在 Colab GPU 运行时挂载 Google Drive，用 Git 将代码同步到 `/content/ToolForge`，然后在终端运行以下命令。
+看到 `Saved to .../runs/step4-all` 后切换 GPU。训练与评测成功后自动同步到 `MyDrive/ToolForge/runs/`。
 
 ```bash
 cd /content/ToolForge
-./colab/runtime.sh restore                  # 每个新运行时只需恢复一次
-./colab/runtime.sh run --smoke              # 先用少量样本试跑
-./colab/runtime.sh run --mode lora          # 试跑成功后启动正式实验
+./colab/runtime.sh restore
+./colab/runtime.sh train --name sft-lora-v3 --mode lora --train-data step4-all && \
+./colab/runtime.sh evaluate --name eval-lora-v3 --model /content/toolforge-runs/sft-lora-v3/export
 ```
 
-正式实验依次完成原模型评测、LoRA 训练和复测，训练前后默认都只做 0-shot 评测。各阶段成功后自动保存到 `MyDrive/ToolForge/runs/`，打开对应目录的 `report.html` 即可查看结果。
+全量 LoRA 默认每 100 次更新保存一次训练状态，详见 [Step 4 操作指南](docs/Step4.md)。结果可在训练和评测目录内的 `report.html` 查看。
 
 [项目计划书原文](docs/ToolForge.md) · [Colab 运行指南](docs/Colab.md) · [实验配置](configs/experiment.yaml)
 
@@ -129,13 +129,9 @@ What is the weather in Shanghai?
 | OOD Test               | 500          |
 | No-call Test           | 200          |
 
-### Step 3: 预热 SFT
+### Step 3 · 为 GRPO 做预热 SFT
 
-不实用全量数据集，使用少量数据，进行全参数 SFT/部分参数 LoRA，让其学会工具调用
-
-Loss 先采用逐 token CE loss.
-
-格式正确性，是否学会工具在少量预热后能否被掌握
+用 2,000 条样本进行 LoRA 训练，以逐 token 交叉熵监督工具调用和拒绝调用的格式。保留 LoRA-v2 适配器，供后续 GRPO 初始化策略模型。
 
 ### RESULTS
 
@@ -147,4 +143,4 @@ Loss 先采用逐 token CE loss.
 
 ### Step 4 · 全量数据 SFT
 
-固定 Step 3 的评测集与 OOD 预留工具，逐步扩大 LoRA 训练数据量。以 v2 为基线，比较逐字符匹配、参数差异、No-call 能力及训练成本。
+从原始 Qwen3-1.7B 新建 LoRA，在全部可用训练数据上训练一轮。沿用 Step 3 的测试集和 OOD 预留工具，只做零样本评测。以逐字符匹配为主指标，另记录两类 No-call 正确率、误拒率、参数差异及训练成本。

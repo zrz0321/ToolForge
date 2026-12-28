@@ -76,6 +76,14 @@ class ProgressTests(unittest.TestCase):
         self.assertIn("50% 50/100 5.0 ex/s ETA 00:10 split 50/75 EM 26.0%", out.getvalue())
         self.assertIn("100% 100/100", out.getvalue())
 
+    def test_resume_eta_only_counts_new_updates(self):
+        out = io.StringIO()
+        with redirect_stderr(out), patch("time.monotonic", side_effect=[0, 0, 10]):
+            progress = Progress("Train", 200, "step", initial=100)
+            progress.update(10)
+        self.assertIn("50% 100/200", out.getvalue())
+        self.assertIn("55% 110/200 1.0 step/s ETA 01:30", out.getvalue())
+
 
 class ReportTests(unittest.TestCase):
     def test_regenerate_training_report_from_drive(self):

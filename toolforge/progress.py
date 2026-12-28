@@ -9,11 +9,11 @@ GIB = 1024 * MIB
 
 
 class Progress:
-    def __init__(self, label, total, unit="bytes"):
+    def __init__(self, label, total, unit="bytes", *, initial=0):
         self.label = label
         self.total = total
         self.unit = unit
-        self.done = 0
+        self.done = self.initial = initial
         self.tty = sys.stderr.isatty()
         self.start = time.monotonic()
         self.last = None
@@ -29,7 +29,7 @@ class Progress:
         self.last = now
         # Tar headers and alignment make the initial directory size an estimate.
         percent = 100 if finished else min(99, self.done * 100 // max(1, self.total))
-        speed = self.done / max(now - self.start, 0.001)
+        speed = (self.done - self.initial) / max(now - self.start, 0.001)
         eta = "--:--"
         if speed:
             left = 0 if finished else int(max(0, self.total - self.done) / speed)
