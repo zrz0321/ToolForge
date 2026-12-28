@@ -10,6 +10,7 @@ from .common import (
 from .progress import Progress
 from .protocol import compact, sft_features
 from .report import save_report
+from .step4 import load_training
 from .training_data import describe_mix, training_rows
 
 
@@ -108,6 +109,8 @@ def main():
     cli = parser(__doc__)
     cli.add_argument("--name", required=True)
     cli.add_argument("--mode", choices=["lora", "full"], help="Override YAML training mode")
+    cli.add_argument("--train-data", help="Use a prepared Step 4 stage, e.g. step4-10k")
+    cli.add_argument("--warm-start", action="store_true", help="Load v2 LoRA and train only the added rows")
     cli.add_argument("--micro-batch-size", type=int, help="Set a fixed training batch and bypass LoRA memory probing")
     cli.add_argument("--smoke", action="store_true", help="Two updates without accumulation, using long samples for larger batches")
     args = cli.parse_args()
@@ -117,6 +120,8 @@ def main():
     settings["smoke"] = args.smoke
     if mode not in ("lora", "full"):
         cli.error("Expected lora or full")
+    if args.warm_start and (not args.train_data or mode != "lora"):
+        cli.error("--warm-start requires --train-data and LoRA training")
     try:
         target = memory_target(settings, mode, args.micro_batch_size)
         plan = batch_settings(settings, args.micro_batch_size, args.smoke)
@@ -126,7 +131,7 @@ def main():
 
     import torch
     from datasets import Dataset
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, PeftModel, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
     from transformers.trainer_callback import PrinterCallback
     from trl import SFTConfig, SFTTrainer
@@ -138,8 +143,13 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(MODEL, local_files_only=True)
     tokenizer.padding_side = "right"
 
-    records, selected = encode_rows(training_rows(config, tokenizer), tokenizer, settings["max_length"],
+    if args.train_data:
+        rows, warm_adapter = load_training(config, args.train_data, args.warm_start)
+    else:
+        rows, warm_adapter = training_rows(config, tokenizer), None
+    records, selected = encode_rows(rows, tokenizer, settings["max_length"],
                                     args.smoke and target is None, plan["train_batch_size"])
+    del rows
     # Full SFT uses fp32 master weights with AMP. LoRA freezes the lower-precision base.
     dtype = torch.bfloat16 if bf16 else torch.float16
     model = AutoModelForCausalLM.from_pretrained(
@@ -150,13 +160,18 @@ def main():
     adapter = None
     if mode == "lora":
         lora = settings["lora"]
-        adapter = LoraConfig(
-            task_type="CAUSAL_LM", r=lora["r"], lora_alpha=lora["alpha"],
-            lora_dropout=lora["dropout"], target_modules=lora["target_modules"], bias="none",
-        )
+        if warm_adapter:
+            print(f"Warm start from {warm_adapter} with a fresh optimizer and scheduler", flush=True)
+            model = PeftModel.from_pretrained(model, str(warm_adapter), is_trainable=True, local_files_only=True)
+        else:
+            adapter = LoraConfig(
+                task_type="CAUSAL_LM", r=lora["r"], lora_alpha=lora["alpha"],
+                lora_dropout=lora["dropout"], target_modules=lora["target_modules"], bias="none",
+            )
         if target is not None:
-            model = get_peft_model(model, adapter)
-            adapter = None  # The trainer receives the already-wrapped model used for probing.
+            if adapter is not None:
+                model = get_peft_model(model, adapter)
+                adapter = None  # The trainer receives the already-wrapped model used for probing.
             effective = settings["train_batch_size"] * settings["gradient_accumulation_steps"]
             size, trials = probe_lora_batch(model, records, effective, target, dtype, smoke=args.smoke)
             plan = batch_settings(settings, size, args.smoke)
@@ -243,6 +258,8 @@ def main():
     }
     if target is not None:
         metrics["batch_probe"] = settings["batch_probe"]
+    if args.train_data:
+        metrics["training_data"] = settings["training_data"]
     write_json(path / "metrics.json", metrics)
     if run:
         run.summary.update(performance)

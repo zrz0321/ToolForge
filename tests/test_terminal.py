@@ -84,6 +84,24 @@ class TerminalTests(unittest.TestCase):
             self.assertIn("inference.shots", error.getvalue())
             run.assert_not_called()
 
+    def test_prepared_data_and_warm_start_are_only_passed_to_training(self):
+        data = self.drive / "runs" / "step4-10k"
+        data.mkdir(parents=True)
+        (data / "_SUCCESS").touch()
+        (data / "training_manifest.json").write_text("{}")
+        config = {"sft": {"mode": "lora"}, "inference": {"shots": [0]}}
+        argv = ["experiment", "run", "--name", "pilot", "--train-data", data.name, "--warm-start"]
+        with patch.object(sys, "argv", argv), patch.object(experiment, "load_config", return_value=config), \
+                patch.object(subprocess, "run") as child, redirect_stdout(io.StringIO()), \
+                patch.object(experiment, "read_json", return_value={"results": {}}):
+            experiment.main()
+        before, training, after = [c.args[0] for c in child.call_args_list]
+        self.assertIn("--warm-start", training)
+        self.assertEqual(training[training.index("--train-data") + 1], data.name)
+        for cmd in (before, after):
+            self.assertNotIn("--warm-start", cmd)
+            self.assertNotIn("--train-data", cmd)
+
     def test_preflight_and_stage_failure_stop_pipeline(self):
         argv = ["experiment", "run", "--name", "demo", "--mode", "full"]
         failure = subprocess.CalledProcessError(3, "evaluate")

@@ -10,11 +10,14 @@ Usage: ./colab/runtime.sh COMMAND [OPTIONS]
   pack                     Parallel gzip to Drive (TOOLFORGE_PACK_THREADS defaults to nproc)
   restore                  Stream, verify and extract from Drive in one pass
   check                    Check the restored environment and run tests
+  prepare-step4 [--audit-only] [--all] [--name NAME]
+                           Build an independent training set on CPU and save it to Drive
   run [--smoke] [--name PREFIX] [--mode lora|full] [--micro-batch-size N] [--config FILE]
+      [--train-data STAGE] [--warm-start]
                            Baseline, SFT and comparison, auto-saving each stage
   evaluate --name NAME [--model EXPORT]
                            Evaluate on test sets (zero-shot by default) and save to Drive
-  train --name NAME [--micro-batch-size N]
+  train --name NAME [--micro-batch-size N] [--train-data STAGE] [--warm-start]
                            Auto-size LoRA batches by default, train and save to Drive
   report NAME              Render an offline HTML report for a saved stage
   sync NAME                Retry a completed stage's Drive copy
@@ -27,7 +30,7 @@ action=${1:-help}
 case "$action" in
     help|-h|--help) usage; exit 0 ;;
     report) shift; exec python3 -B -m toolforge.report "$@" ;;
-    build|pack|restore|check|run|train|evaluate|sync|python) shift ;;
+    build|pack|restore|check|prepare-step4|run|train|evaluate|sync|python) shift ;;
     *) usage >&2; exit 2 ;;
 esac
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
@@ -35,6 +38,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
         run|sync) exec python3 -B -m toolforge.experiment "$action" --help ;;
         train|evaluate) exec python3 -B -m "toolforge.$action" --help ;;
         build) exec python3 -B -m toolforge.prepare --help ;;
+        prepare-step4) exec python3 -B -m toolforge.step4 --help ;;
         *) usage; exit 0 ;;
     esac
 fi
@@ -119,10 +123,14 @@ case "$action" in
         export HF_HUB_OFFLINE=1
         check_runtime
         ;;
-    run|sync|train|evaluate|python)
+    prepare-step4|run|sync|train|evaluate|python)
         if [[ ! -x "$python" ]]; then
             echo "Runtime missing. Run ./colab/runtime.sh restore first." >&2
             exit 1
+        fi
+        if [[ "$action" == prepare-step4 ]]; then
+            # Read the base model and xLAM from disk. Only the separate QA sources need HF.
+            exec "$python" -u -m toolforge.step4 "$@"
         fi
         export HF_HUB_OFFLINE=1
         case "$action" in

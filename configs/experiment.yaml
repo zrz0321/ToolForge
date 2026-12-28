@@ -47,6 +47,14 @@ sft:
     alpha: 32
     dropout: 0.05
     target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+step4:
+  warmup_run: sft-lora-v2
+  evaluation_run: eval-lora-v2
+  # Use a pinned HF revision or null to disable a source. Only prepare-step4 fetches these.
+  qa_sources:
+    dolly: main      # CC BY-SA 3.0
+    no_robots: main  # CC BY-NC 4.0 (noncommercial)
+    ultrachat: main  # MIT, only if the two primary sources fall short
 wandb:
   project: ToolForge
   mode: offline  # online / offline / disabled

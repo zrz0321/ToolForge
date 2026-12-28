@@ -32,7 +32,7 @@ def tool_terms(tools):
     return terms
 
 
-def mix_rows(train, unavailable, questions, seed, fits):
+def mix_rows(train, unavailable, questions, seed, fits, *, preserve_targets=True):
     count = unavailable + len(questions)
     if not count:
         return train
@@ -42,7 +42,7 @@ def mix_rows(train, unavailable, questions, seed, fits):
     remaining = Counter(name for names in targets for name in names)
     replace = []
     for i in rng.sample(range(len(train)), len(train)):
-        if all(remaining[name] > 1 for name in targets[i]):
+        if not preserve_targets or all(remaining[name] > 1 for name in targets[i]):
             replace.append(i)
             remaining.subtract(targets[i])
             if len(replace) == count:

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from .batch_probe import memory_target
 from .common import ROOT, check_new_run, load_config, read_json, sync_run
+from .step4 import completed
 from .train import batch_settings
 from .training_data import mix_counts
 
@@ -17,13 +18,21 @@ def run_experiment(args):
     if not isinstance(shots, list) or 0 not in shots:
         raise ValueError("run requires 0 in inference.shots for the zero-shot SFT comparison")
     settings = config["sft"]
-    if "no_call" in settings:
+    if "no_call" in settings and not args.train_data:
         mix_counts(settings, config["data"]["sizes"]["sft_train"])
     mode = args.mode or settings["mode"]
     if mode not in {"lora", "full"}:
         raise ValueError("Expected lora or full")
     memory_target(settings, mode, args.micro_batch_size)
     train_options = ["--mode", mode]
+    if args.warm_start and (not args.train_data or mode != "lora"):
+        raise ValueError("--warm-start requires --train-data and LoRA training")
+    if args.train_data:
+        if not (completed(args.train_data) / "training_manifest.json").is_file():
+            raise ValueError("Expected a prepared Step 4 training set")
+        train_options.extend(["--train-data", args.train_data])
+    if args.warm_start:
+        train_options.append("--warm-start")
     if args.micro_batch_size is not None:
         # Reject an invalid batch before starting the expensive baseline.
         batch_settings(settings, args.micro_batch_size, args.smoke)
@@ -71,6 +80,8 @@ def main():
     run = commands.add_parser("run", description=__doc__)
     run.add_argument("--name", help="Experiment prefix (default: UTC timestamp)")
     run.add_argument("--mode", choices=["lora", "full"], help="Override sft.mode in YAML")
+    run.add_argument("--train-data", help="Use a prepared Step 4 stage, e.g. step4-10k")
+    run.add_argument("--warm-start", action="store_true", help="Load v2 LoRA and train only the added rows")
     run.add_argument("--micro-batch-size", type=int, help="Set a fixed training batch and bypass LoRA memory probing")
     run.add_argument("--config", default=ROOT / "configs/experiment.yaml", help="YAML configuration")
     run.add_argument("--smoke", action="store_true", help="Two rows per split, two optimizer steps")
