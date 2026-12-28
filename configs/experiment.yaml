@@ -42,7 +42,8 @@ sft:
   warmup_ratio: 0.05
   logging_steps: 5
   lora:
-    target_vram_gib: 20  # Probe at startup. Set null or pass --micro-batch-size to use a fixed size.
+    target_vram_gib: 23  # Probe at startup. Set null or pass --micro-batch-size to use a fixed size.
+    vram_reserve_mib: 64  # Allow a 21.93 GiB estimate on a 22.03 GiB L4. Increase for more headroom.
     r: 16
     alpha: 32
     dropout: 0.05

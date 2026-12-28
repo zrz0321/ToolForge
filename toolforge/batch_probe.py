@@ -5,6 +5,7 @@ import math
 
 
 GIB = 2**30
+DEFAULT_RESERVE_MIB = 64
 
 
 def memory_target(settings, mode, override):
@@ -13,15 +14,19 @@ def memory_target(settings, mode, override):
     target = settings.get("lora", {}).get("target_vram_gib")
     if target is not None and (type(target) not in (float, int) or not math.isfinite(target) or target <= 0):
         raise ValueError("sft.lora.target_vram_gib must be a positive number or null")
+    reserve = settings.get("lora", {}).get("vram_reserve_mib", DEFAULT_RESERVE_MIB)
+    if target is not None and (type(reserve) is not int or reserve < 0):
+        raise ValueError("sft.lora.vram_reserve_mib must be a non-negative integer")
     return target
 
 
-def choose_batch(effective, max_batch, target, total, measure):
-    """Stop within 5% of the target, leaving room for the trainer and allocator."""
+def choose_batch(effective, max_batch, target, total, measure, *, reserve_mib=DEFAULT_RESERVE_MIB):
+    """Stop near the target while respecting the device's physical memory limit."""
     if max_batch < 1:
         raise ValueError("Not enough training samples for the batch probe")
-    headroom_limit = total - 1.25
+    headroom_limit = total - reserve_mib / 1024
     ceiling = min(target * 1.05, headroom_limit)
+    print(f"  probe ceiling {ceiling:.2f} GiB (reserve {reserve_mib} MiB)", flush=True)
     trials = []
     chosen = None
     for size in range(1, min(effective, max_batch) + 1):
@@ -37,6 +42,8 @@ def choose_batch(effective, max_batch, target, total, measure):
             if size == 1:
                 print("  The smallest batch exceeds the budget. Using one example per pass.", flush=True)
                 chosen = 1
+            else:
+                print(f"  batch {size} exceeds the probe ceiling, keeping batch {chosen}", flush=True)
             break
         chosen = size
         if peak >= 0.95 * min(target, headroom_limit):
@@ -46,7 +53,7 @@ def choose_batch(effective, max_batch, target, total, measure):
     return chosen, trials
 
 
-def probe_lora_batch(model, records, effective, target, dtype, smoke=False):
+def probe_lora_batch(model, records, effective, target, dtype, smoke=False, *, reserve_mib=DEFAULT_RESERVE_MIB):
     """Probe real LoRA gradients without stepping an optimizer or advancing the training RNG."""
     import torch
 
@@ -103,7 +110,8 @@ def probe_lora_batch(model, records, effective, target, dtype, smoke=False):
     try:
         with torch.random.fork_rng(devices=[device]):
             max_batch = len(records) // 2 if smoke else len(records)
-            size, trials = choose_batch(effective, max_batch, target, total / GIB, measure)
+            size, trials = choose_batch(effective, max_batch, target, total / GIB, measure,
+                                        reserve_mib=reserve_mib)
             print(f"LoRA batch probe selected {size} examples per pass", flush=True)
             return size, trials
     finally:

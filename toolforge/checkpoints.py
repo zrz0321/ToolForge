@@ -39,6 +39,12 @@ def training_spec(config, bf16):
     }
 
 
+def resume_spec(spec):
+    # Resume uses the saved micro-batch, even for archives created under an older probe budget.
+    lora = {k: v for k, v in spec.get("lora", {}).items() if k not in {"target_vram_gib", "vram_reserve_mib"}}
+    return {**spec, "lora": lora}
+
+
 def files(spec):
     return FILES if spec["bf16"] else FILES | {"scaler.pt"}
 
@@ -78,7 +84,7 @@ def restore(name, local, spec):
         try:
             with ZipFile(archive) as bundle:
                 meta = json.loads(bundle.read("toolforge.json"))
-                if meta["spec"] != spec:
+                if resume_spec(meta["spec"]) != resume_spec(spec):
                     raise ValueError("Checkpoint training data, precision or SFT settings differ")
                 if json.loads(bundle.read("trainer_state.json"))["global_step"] != step:
                     raise ValueError("Unexpected checkpoint step")

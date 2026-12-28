@@ -41,7 +41,8 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual({file.name for file in path.iterdir()}, checkpoints.FILES | {"scaler.pt"})
 
     def test_mismatched_or_missing_run_is_rejected(self):
-        for change in (dict(bf16=True), dict(training_manifest="other"), dict(effective_batch=8)):
+        for change in (dict(bf16=True), dict(training_manifest="other"), dict(effective_batch=8),
+                       dict(lora={"r": 32, "target_vram_gib": 23})):
             with self.assertRaisesRegex(ValueError, "differ"):
                 checkpoints.restore("run", self.local, dict(self.spec, **change))
         with self.assertRaises(FileNotFoundError):

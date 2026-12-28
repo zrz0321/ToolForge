@@ -220,7 +220,7 @@ class Step4Tests(unittest.TestCase):
         self.cfg["sft"].update(mode="lora", train_batch_size=1, gradient_accumulation_steps=16,
                                 learning_rate={"lora": 0.0002}, warmup_ratio=0.05, epochs=1,
                                 eval_batch_size=1, logging_steps=5)
-        self.cfg["sft"]["lora"]["target_vram_gib"] = 20
+        self.cfg["sft"]["lora"].setdefault("target_vram_gib", 20)
         self.cfg["step4"]["checkpoint_steps"] = 100
         self.cfg["wandb"] = {"mode": "disabled"}
         modules = {m: MagicMock() for m in ("torch", "peft", "transformers", "datasets", "trl",
@@ -280,6 +280,8 @@ class Step4Tests(unittest.TestCase):
         callback = trainer.call_args.kwargs["callbacks"][-1]
         state = SimpleNamespace(is_world_process_zero=True, global_step=100, max_steps=632)
         callback.on_save(SimpleNamespace(**opts), state, None)
+        # The new probe budget must not invalidate a 20 GiB checkpoint or change its batch size.
+        self.cfg["sft"]["lora"].update(target_vram_gib=23, vram_reserve_mib=64)
         with patch.object(common, "RUNS", self.runs.parent / "new-runtime"):
             restored, probe = self.mock_training("--name", "resumed", *args, "--resume-from", "v3")
         probe.assert_not_called()

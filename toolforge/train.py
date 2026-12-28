@@ -4,7 +4,7 @@ import heapq
 from itertools import islice
 
 from . import checkpoints
-from .batch_probe import memory_target, probe_lora_batch
+from .batch_probe import DEFAULT_RESERVE_MIB, memory_target, probe_lora_batch
 from .common import (
     MODEL, check_new_run, finish_run, load_config, load_split, new_run, parser, start_wandb, write_json,
 )
@@ -201,9 +201,11 @@ def main():
             adapter = None  # The trainer receives the already-wrapped model.
         if target is not None:
             effective = settings["train_batch_size"] * settings["gradient_accumulation_steps"]
-            size, trials = probe_lora_batch(model, records, effective, target, dtype, smoke=args.smoke)
+            reserve = lora.get("vram_reserve_mib", DEFAULT_RESERVE_MIB)
+            size, trials = probe_lora_batch(model, records, effective, target, dtype, smoke=args.smoke,
+                                             reserve_mib=reserve)
             plan = batch_settings(settings, size, args.smoke)
-            settings["batch_probe"] = {"target_gib": target, "trials": trials}
+            settings["batch_probe"] = {"target_gib": target, "reserve_mib": reserve, "trials": trials}
             if args.smoke:
                 records, selected = choose_smoke_subset(records, selected, size)
 

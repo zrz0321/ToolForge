@@ -80,6 +80,21 @@ class BatchingTests(unittest.TestCase):
             "train_batch_size": 2, "gradient_accumulation_steps": 8, "group_by_length": True,
         })
 
+    def test_l4_allows_four_unless_over_budget_or_oom(self):
+        for peak, expected in ((21.93, 4), (21.98, 2), (22.04, 2), (None, 2)):
+            measure = MagicMock(side_effect=[8.36, 13.06, peak])
+            with self.subTest(peak=peak), redirect_stdout(io.StringIO()):
+                size, _ = choose_batch(16, 33969, 23, 22.03, measure)
+                self.assertEqual(measure.call_args_list, [call(1), call(2), call(4)])
+                self.assertEqual(size, expected)
+                self.assertEqual(batch_settings(self.config, size)["gradient_accumulation_steps"], 16 // expected)
+
+    def test_invalid_memory_reserve_rejected_for_auto_probe(self):
+        for value in (-1, 0.5, True, "64", None):
+            self.config["lora"] = {"target_vram_gib": 23, "vram_reserve_mib": value}
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "vram_reserve_mib"):
+                memory_target(self.config, "lora", None)
+
     def test_probe_budget_and_gpu_headroom(self):
         for total, peaks, expected in (
             (22.5, [14.4, 20.5], 2),
@@ -90,7 +105,7 @@ class BatchingTests(unittest.TestCase):
             (24, [7, 9, 12, 20], 8),
         ):
             with self.subTest(total=total, peaks=peaks), redirect_stdout(io.StringIO()):
-                size, trials = choose_batch(16, 2000, 20, total, MagicMock(side_effect=peaks))
+                size, trials = choose_batch(16, 2000, 20, total, MagicMock(side_effect=peaks), reserve_mib=1280)
                 self.assertEqual(size, expected)
                 self.assertEqual([t["estimated_peak_gib"] for t in trials], peaks)
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "batch size 1"):
