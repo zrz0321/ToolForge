@@ -59,11 +59,13 @@ def evaluation(summary):
         count = f'<small>{int(stats["count"])} 条样本</small>' if "count" in stats else ""
         bars = score_bar(em, GREEN)
         change_text = ""
-        if delta:
+        if key in delta:
             change = delta[key]["exact_match"]
             bars = score_bar(max(0, min(1, em - change)), BLUE) + bars
             color = GREEN if change > 0 else ORANGE if change < 0 else "#52667c"
             change_text = f'<span class="change" style="color:{color}">{100*change:+.2f} pp</span>'
+        elif key in summary.get("skipped_deltas", {}):
+            change_text = '<span class="change">样本不同</span>'
         scores.append(f'<div class="score"><div>{escape(key)}{count}</div>'
                       f'<div class="series">{bars}</div>{change_text}</div>')
         cells = [f'<th>{escape(key)}</th>', bar(em)]
@@ -72,6 +74,19 @@ def evaluation(summary):
     note = "右侧为本次评测相对基线的变化，单位为百分点。" if delta else ""
     result = (f'<section><h2>逐字符准确率</h2><p>{legend}{note}</p>'
               f'<div class="scores">{"".join(scores)}</div></section>')
+    if summary.get("no_call_by_type"):
+        labels = {"unavailable": "无可用工具", "direct_qa": "无需工具的问答"}
+        details = []
+        for key, groups in summary["no_call_by_type"].items():
+            for kind, group in groups.items():
+                change = group.get("delta_exact_match")
+                text = f"{100 * change:+.2f} pp" if change is not None else "—"
+                details.append(f'<tr><th>{escape(key)} · {escape(labels.get(kind, kind))}</th>'
+                               f'<td>{int(group["count"])}</td>{bar(group["exact_match"])}'
+                               f'<td>{text}</td>{bar(group["no_call"], BLUE)}</tr>')
+        result += ('<section><h2>No-call 分项</h2><table><thead><tr><th>评测集与类型</th>'
+                   '<th>样本数</th><th>逐字符准确率</th><th>较基线</th><th>明确拒绝调用</th>'
+                   f'</tr></thead><tbody>{"".join(details)}</tbody></table></section>')
     if metrics:
         headers = "".join(f"<th>{title}</th>" for title in ["评测集", "准确率", *metrics.values()])
         result += ('<section><h2>本次评测明细</h2>'
@@ -129,6 +144,10 @@ def training(metrics):
             f"峰值预留 {float(perf['peak_reserved_gib']):.2f} GiB",
         ])
     overview = f'<section><h2>训练性能</h2>{" · ".join(summary)}</section>' if summary else ""
+    if mix := metrics.get("training_mix"):
+        overview += (f'<section><h2>训练样本</h2>调用工具 {int(mix["positive"]):,} 条'
+                     f' · 无可用工具 {int(mix["unavailable"]):,} 条'
+                     f' · 无需工具的问答 {int(mix["direct_qa"]):,} 条</section>')
     loss = curve("交叉熵损失", history, [("loss", "训练", BLUE), ("eval_loss", "验证", ORANGE)])
     lr = curve("学习率", history, [("learning_rate", "学习率", GREEN)])
     if not loss and not lr:

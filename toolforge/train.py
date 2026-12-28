@@ -5,8 +5,9 @@ from itertools import islice
 
 from .common import MODEL, finish_run, load_config, load_split, new_run, parser, start_wandb, write_json
 from .progress import Progress
-from .protocol import sft_features
+from .protocol import compact, sft_features
 from .report import save_report
+from .training_data import describe_mix, training_rows
 
 
 def batch_settings(settings, micro_batch_size=None, smoke=False):
@@ -34,6 +35,15 @@ def smoke_records(records, batch_size):
     if len(longest) < 2 * batch_size:
         raise ValueError("The smoke test requires two complete micro-batches of training data")
     return longest
+
+
+def encode_rows(rows, tokenizer, max_length, smoke=False, batch_size=1):
+    encoded = (dict(sft_features(row, tokenizer), source_index=i) for i, row in enumerate(rows))
+    records = smoke_records(encoded, batch_size) if smoke else list(encoded)
+    if any(len(r["input_ids"]) > max_length for r in records):
+        raise ValueError("Overlength example. Rebuild the splits with the current template.")
+    selected = [rows[r.pop("source_index")] for r in records]
+    return records, selected
 
 
 def training_progress(validation_batches):
@@ -120,20 +130,21 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(MODEL, local_files_only=True)
     tokenizer.padding_side = "right"
 
-    def features(split):
-        rows = load_split(split, config)
-        encoded = (sft_features(row, tokenizer) for row in rows)
-        size = micro if split == "sft_train" else 1
-        records = smoke_records(encoded, size) if args.smoke else list(encoded)
-        if any(len(r["input_ids"]) > settings["max_length"] for r in records):
-            raise ValueError("Overlength example. Rebuild the splits with the current template.")
-        if args.smoke and size > 1:
-            print(f"Smoke test: {len(records)} longest training examples, "
-                  f"up to {len(records[0]['input_ids'])} tokens", flush=True)
-        return Dataset.from_list(records)
-
-    train, validation = features("sft_train"), features("validation")
+    records, selected = encode_rows(training_rows(config, tokenizer), tokenizer, settings["max_length"],
+                                    args.smoke, micro)
+    settings["training_mix"] = describe_mix(selected)
+    if args.smoke and micro > 1:
+        print(f"Smoke test: {len(records)} longest training examples, "
+              f"up to {len(records[0]['input_ids'])} tokens", flush=True)
+    train = Dataset.from_list(records)
+    del records
+    valid, _ = encode_rows(load_split("validation", config), tokenizer, settings["max_length"], args.smoke)
+    validation = Dataset.from_list(valid)
     path = new_run(args.name, config)
+    with (path / "no_call_train.jsonl").open("w", encoding="utf-8") as stream:
+        for row in selected:
+            if "no_call_type" in row:
+                stream.write(compact(row) + "\n")
     print(f"Training {mode} in {path} ({len(train)} train, {len(validation)} validation)", flush=True)
     print(f"{torch.cuda.get_device_name()}: {micro} examples x {accumulation} accumulation steps "
           f"= {micro * accumulation} examples/update, group_by_length={settings['group_by_length']}", flush=True)
@@ -205,6 +216,7 @@ def main():
     tokenizer.save_pretrained(export)
     write_json(path / "metrics.json", {
         "train": result.metrics, "history": trainer.state.log_history, "performance": performance,
+        "training_mix": settings["training_mix"],
     })
     if run:
         run.summary.update(performance)

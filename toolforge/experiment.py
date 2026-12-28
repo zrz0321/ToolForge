@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from .common import ROOT, check_new_run, load_config, read_json, sync_run
 from .train import batch_settings
+from .training_data import mix_counts
 
 
 def run_experiment(args):
@@ -15,6 +16,8 @@ def run_experiment(args):
     if not isinstance(shots, list) or 0 not in shots:
         raise ValueError("run requires 0 in inference.shots for the zero-shot SFT comparison")
     settings = config["sft"]
+    if "no_call" in settings:
+        mix_counts(settings, config["data"]["sizes"]["sft_train"])
     mode = args.mode or settings["mode"]
     if mode not in {"lora", "full"}:
         raise ValueError("Expected lora or full")
@@ -48,8 +51,16 @@ def run_experiment(args):
     summary = read_json(after / "summary.json")
     print(f"\n{'Exact match':<26} {'Base':>9} {'SFT':>9} {'Delta (pp)':>12}")
     for key, result in summary["results"].items():
+        if key in summary.get("skipped_deltas", {}):
+            print(f"{key:<26} {'—':>9} {result['exact_match']:>9.2%} {'—':>12}")
+            continue
         delta = summary["delta"][key]["exact_match"] * 100
         print(f"{key:<26} {before[key]['exact_match']:>9.2%} {result['exact_match']:>9.2%} {delta:>+12.2f}")
+        for kind, group in summary.get("no_call_by_type", {}).get(key, {}).items():
+            if "delta_exact_match" in group:
+                diff = group["delta_exact_match"]
+                value = group["exact_match"]
+                print(f"  {kind:<24} {value - diff:>9.2%} {value:>9.2%} {100 * diff:>+12.2f}")
 
 
 def main():

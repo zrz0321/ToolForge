@@ -15,6 +15,9 @@ data:
     no_call_test: 200
 inference:
   splits: [id_test, ood_test, no_call_test]
+  no_call_test:
+    direct_qa: 100  # Remaining 100 rows retain their original unavailable-tool queries.
+    questions: configs/no_call_qa_test.txt
   shots: [0, 3]  # Base model only. SFT exports always use zero-shot.
   max_model_len: 8192
   max_new_tokens: 512
@@ -23,6 +26,11 @@ inference:
 sft:
   mode: lora
   max_length: 4096
+  # Replace positive rows within sft_train. Set both counts to 0 for the original mixture.
+  no_call:
+    unavailable: 100
+    direct_qa: 100
+    questions: configs/no_call_qa.txt
   epochs: 1
   train_batch_size: 1
   eval_batch_size: 1

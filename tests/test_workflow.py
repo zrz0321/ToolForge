@@ -176,3 +176,66 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(split=split), self.assertRaises(SystemExit):
                 self.evaluate(split)
             self.assertFalse((self.runs / split).exists())
+
+    def test_mixed_no_call_groups_and_per_sample_audit(self):
+        self.config["inference"]["no_call_test"] = {"direct_qa": 2}
+        base = self.evaluate("base", "--split", "no_call_test")
+        key = "no_call_test_0shot"
+        self.assertEqual(set(base["results"]), {key, "no_call_test_3shot"})
+        export = self.home / "adapter"
+        export.mkdir()
+        (export / "adapter_config.json").write_text("{}")
+
+        def answer(engine, prompts):
+            # Only the synthetic xLAM requests here contain the word Question.
+            return [Generation("<no_call/> " if "Question " in p else "<no_call/>", "stop", 1)
+                    for p in prompts]
+
+        with patch.object(FakeEngine, "generate", answer), patch.object(evaluate, "start_wandb") as wandb:
+            after = self.evaluate("after", "--split", "no_call_test", "--model", export,
+                                  "--baseline", self.runs / "base")
+            log = wandb.return_value.log.call_args.args[0]
+            self.assertEqual(log[f"{key}/direct_qa/exact_match"], 1)
+        self.assertEqual(after["no_call_test_sha256"], base["no_call_test_sha256"])
+        self.assertEqual(set(after["results"]), {key})
+        self.assertEqual(after["results"][key]["exact_match"], 2/5)
+        self.assertEqual(after["results"][key]["no_call"], 1)
+        groups = after["no_call_by_type"][key]
+        self.assertEqual(groups["unavailable"]["count"], 3)
+        self.assertEqual(groups["unavailable"]["exact_match"], 0)
+        self.assertEqual(groups["direct_qa"]["count"], 2)
+        self.assertEqual(groups["direct_qa"]["delta_exact_match"], 1)
+        saved = self.drive / "runs/after"
+        records = [json.loads(line) for line in (saved / f"{key}.jsonl").read_text().splitlines()]
+        self.assertEqual([r["no_call_type"] for r in records[:2]], ["unavailable", "direct_qa"])
+        self.assertTrue(all(r["query"] and r["candidate_tool_names"] and r["reference"] == "<no_call/>"
+                            for r in records))
+        self.assertIn("original_tool_names", records[0])
+        self.assertNotIn("original_tool_names", records[1])
+        self.assertIn("无需工具的问答", (saved / "report.html").read_text())
+        smoke = self.evaluate("smoke", "--split", "no_call_test", "--limit", 2)
+        for group in smoke["no_call_by_type"][key].values():
+            self.assertEqual(group["count"], 1)
+
+    def test_skip_only_noncomparable_no_call_delta(self):
+        base = self.evaluate("legacy")
+        base.pop("no_call_test_sha256")
+        base.pop("no_call_by_type")
+        common.write_json(self.runs / "legacy/summary.json", base)
+        key = "no_call_test_0shot"
+        legacy = self.evaluate("same", "--baseline", self.runs / "legacy")
+        self.assertIn(key, legacy["delta"])
+        self.config["inference"]["no_call_test"] = {"direct_qa": 2}
+        after = self.evaluate("mixed", "--baseline", self.runs / "legacy")
+        self.assertIn("id_test_0shot", after["delta"])
+        self.assertIn(key, after["results"])
+        self.assertNotIn(key, after["delta"])
+        self.assertIn(key, after["skipped_deltas"])
+        self.assertIn("样本不同", (self.runs / "mixed/report.html").read_text())
+        # Same split size and mixture, but different actual questions.
+        path = self.home / "other_questions.txt"
+        path.write_text("How many wheels does a bicycle have?\nWhat does it mean to be on time?\n")
+        self.config["inference"]["no_call_test"]["questions"] = str(path)
+        changed = self.evaluate("changed", "--baseline", self.runs / "mixed")
+        self.assertNotEqual(changed["no_call_test_sha256"], after["no_call_test_sha256"])
+        self.assertNotIn(key, changed["delta"])

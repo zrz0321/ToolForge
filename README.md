@@ -139,14 +139,20 @@ cd /content/ToolForge
 
 | 划分 | 数量 | 用途和限制 |
 | --- | ---: | --- |
-| `sft_train` | 2,000 | 预热训练和 few-shot 示例的唯一来源 |
+| `sft_train` | 2,000 | 固定的 xLAM 正样本池，供原模型 few-shot 评测和 SFT 构造训练样本 |
 | `preference_pool` | 1,000 | 预留，当前不参与训练和评测 |
 | `validation` | 200 | 仅在每轮 SFT 结束时计算验证损失（`eval_loss`） |
 | `id_test` | 500 | 所有目标工具名在训练答案中出现过 |
 | `ood_test` | 500 | 所有目标工具名来自预留集合，训练提示和答案均未出现 |
-| `no_call_test` | 200 | 用独立问题和另一条训练样本的工具列表构造，期望输出 `<no_call/>` |
+| `no_call_test` | 200 | 默认 100 条无可用工具、100 条无需工具的问答，期望输出 `<no_call/>` |
 
-OOD 按工具名定义。随机预留约 15% 的目标工具名，训练集、偏好池、验证集和 ID 测试的可用工具列表都排除这些名称。No-call 是合成负例。替换后的工具名与原工具列表完全不相交，但不同名称仍可能有相同功能，需结合记录中的 `donor_id` 和 `original_tool_names` 抽查。No-call 只用于测试。
+OOD 按工具名定义。随机预留约 15% 的目标工具名，训练集、偏好池、验证集和 ID 测试的可用工具列表都排除这些名称。
+
+#### No-call 测试集
+
+评测时从归档中的 200 条工具不匹配样本构造两类测试，保留全部非空工具列表。前 100 条沿用原问题（`unavailable`），后 100 条的问题替换为[独立英文测试题库](configs/no_call_qa_test.txt)中的普通问答（`direct_qa`）。两类交替排列，试跑各取 1 条。训练时会排除与测试题重复的问答。
+
+`inference.no_call_test.direct_qa` 控制问答条数，剩余样本均为工具不匹配。设为 0 或使用未设置该项的旧配置时沿用原测试集。训练配比可独立修改。无需改动归档或重建数据。
 
 [协议实现](toolforge/protocol.py) 在系统消息的 `<tools>` 中逐行放置工具定义，使用 Qwen3 关闭思考时的空 `<think>` 前缀。评测输入到当前助手前缀为止。训练在其后拼接目标和 `<|im_end|>`。每个调用使用一个独立块，多次调用按参考顺序用单个换行连接。
 
@@ -163,6 +169,18 @@ OOD 按工具名定义。随机预留约 15% 的目标工具名，训练集、�
 - 原模型按 `inference.shots` 评测，默认 0-shot 和 3-shot。示例固定为训练集中满足长度预算的前几条完整对话。使用 `run` 时需保留 0-shot 作为对照。
 - 指定 `--model` 加载 LoRA 或全参数 SFT 导出时，只做 0-shot，不读取训练集示例。`--baseline` 仅对比相同测试集的 0-shot 结果。
 
+No-call 整体准确率按全部样本计算。终端、W&B 和报告同时展示两类结果，`summary.json` 中按类型汇总到 `no_call_by_type`。逐条预测保留 `no_call_type`、`query`、`candidate_tool_names` 和 `donor_id`。工具不匹配样本的 `original_tool_names` 是原候选列表，可能包含干扰项。
+
+使用旧的 `base-v1` 仍可比较 ID 和 OOD。脚本核对 No-call 实际样本的 SHA-256，测试问题或候选工具变化时保留本轮成绩并跳过对应差值。要在相同的新测试集上比较旧模型和新模型，可以只复测 No-call。以下命令假定已有 `sft-lora-v1` 和 `sft-lora-v2` 的导出目录。
+
+```bash
+./colab/runtime.sh evaluate --split no_call_test --name nocall-v1 \
+  --model /content/toolforge-runs/sft-lora-v1/export
+./colab/runtime.sh evaluate --split no_call_test --name nocall-v2 \
+  --model /content/toolforge-runs/sft-lora-v2/export \
+  --baseline /content/toolforge-runs/nocall-v1
+```
+
 | 指标 | 定义 |
 | --- | --- |
 | `exact_match` | 逐字符比较解码文本与规定的参考文本。只去掉终止 EOS。空白、大小写、换行、JSON 字段顺序、参数顺序、调用顺序均影响成绩 |
@@ -176,6 +194,28 @@ OOD 按工具名定义。随机预留约 15% 的目标工具名，训练集、�
 参考文本由原始答案生成紧凑 JSON，外层固定为 `name`、`arguments`，保留参数原顺序。预测文本直接比较，不经解析、重新序列化或去空格。对于 No-call 主要看 `exact_match`、`no_call` 和 `has_tool_call`，正确拒绝时工具名和参数名两项为假。
 
 ### Step 3 · 预热和对照
+
+#### 训练中的 No-call 样本
+
+LoRA 和全参数 SFT 都在训练前按 [配置](configs/experiment.yaml) 的 `sft.no_call` 构造训练集。默认从 2,000 条正样本中替换 200 条，训练总量和每轮更新步数不变。数量是样本条数，两个值均设为 0 或使用没有该配置的旧 YAML 时沿用全正样本训练。
+
+| 类型 | 默认条数 | 输入与监督目标 |
+| --- | ---: | --- |
+| 正样本 | 1,800 | 保留 xLAM 原问题、候选工具及正确调用 |
+| `unavailable` | 100 | 保留需要工具的原问题，换成其他训练样本的非空工具列表，目标为 `<no_call/>` |
+| `direct_qa` | 100 | 常识、阅读理解、语言和简单推理等无需外部工具的问题，仍提供训练集中的非空工具列表，目标为 `<no_call/>` |
+
+本阶段训练工具调用决策，普通问答的自然语言答案不参与训练。两类负例均只对 `<no_call/>` 和 EOS 计算损失。问答从 [英文问题库](configs/no_call_qa.txt) 按种子选取，排除与固定划分重复的问题。可修改 `sft.no_call.questions` 指向自备的 UTF-8 文本，每行一个问题，路径相对仓库根目录。
+
+抽样保留每个原目标工具至少一条正例，避免改变 ID 测试的含义。负例的候选工具只取自保留的正例。工具不匹配样本排除同名工具、部分共享关键词的工具和相同描述的工具，仍可能存在功能相近的工具。训练前可在已恢复的 CPU 或 GPU 运行时预览样本，只加载分词器。修改混合数量或问题库只需同步代码，无需重新划分、打包或运行历史基线。
+
+```bash
+./colab/runtime.sh python -m toolforge.training_data --examples 5
+```
+
+训练阶段目录内的 `no_call_train.jsonl` 保存选入训练集的负例、类型和工具来源 `donor_id`。工具不匹配样本还记录 `original_tool_names` 和 `original_calls`，便于核对标签。原始答案不出现在模型输入中。`metrics.json` 的 `training_mix` 和 `report.html` 显示各类样本数量。`--smoke` 只报告试跑子集，可能不包含全部类型。
+
+#### 训练与输出
 
 Transformers 加载本地模型，TRL SFTTrainer 和 Accelerate 完成单卡训练。默认 PEFT LoRA，秩 16，学习率 2e-4，训练 1 轮。全参数模式学习率 2e-5。训练前检查标签掩码，系统、用户、助手前缀和补齐位置均为 `-100`，只对助手目标及 EOS 计算逐 token 交叉熵。
 
