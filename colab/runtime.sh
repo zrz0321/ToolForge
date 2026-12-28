@@ -13,7 +13,7 @@ Usage: ./colab/runtime.sh COMMAND [OPTIONS]
   run [--smoke] [--name PREFIX] [--mode lora|full] [--micro-batch-size N] [--config FILE]
                            Baseline, SFT and comparison, auto-saving each stage
   evaluate --name NAME [--model EXPORT]
-                           Evaluate on test sets (zero-shot only for exports) and save to Drive
+                           Evaluate on test sets (zero-shot by default) and save to Drive
   train --name NAME [--micro-batch-size N]
                            Train and save to Drive, keeping the effective batch fixed
   report NAME              Render an offline HTML report for a saved stage

@@ -18,7 +18,7 @@ inference:
   no_call_test:
     direct_qa: 100  # Remaining 100 rows retain their original unavailable-tool queries.
     questions: configs/no_call_qa_test.txt
-  shots: [0, 3]  # Base model only. SFT exports always use zero-shot.
+  shots: [0]  # Zero-shot by default. SFT exports always use zero-shot.
   max_model_len: 8192
   max_new_tokens: 512
   batch_size: 32

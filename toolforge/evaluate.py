@@ -1,4 +1,4 @@
-"""Evaluate test splits. Only the base model uses few-shot demonstrations."""
+"""Evaluate test splits zero-shot by default. Only the base model supports optional few-shot runs."""
 
 from pathlib import Path
 

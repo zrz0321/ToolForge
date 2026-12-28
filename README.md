@@ -26,7 +26,7 @@ cd /content/ToolForge
 ./colab/runtime.sh run --mode lora          # 试跑成功后启动正式实验
 ```
 
-正式实验依次完成原模型评测、LoRA 训练和 0-shot 复测。各阶段成功后自动保存到 `MyDrive/ToolForge/runs/`，打开对应目录的 `report.html` 即可查看结果。
+正式实验依次完成原模型评测、LoRA 训练和复测，训练前后默认都只做 0-shot 评测。各阶段成功后自动保存到 `MyDrive/ToolForge/runs/`，打开对应目录的 `report.html` 即可查看结果。
 
 [项目计划书原文](docs/ToolForge.md) · [Colab 运行指南](docs/Colab.md) · [实验配置](configs/experiment.yaml)
 

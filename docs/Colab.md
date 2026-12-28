@@ -59,7 +59,7 @@ cd /content/ToolForge
 
 | 阶段 | 本地和 Drive 下的目录名 |
 | --- | --- |
-| 原模型 0-shot 和 3-shot 评测 | `warmup-base` |
+| 原模型 0-shot 评测 | `warmup-base` |
 | SFT 训练、验证和模型导出 | `warmup-lora` |
 | 仅做 0-shot 复测，与原模型的 0-shot 结果比较 | `warmup-lora-eval` |
 
@@ -92,7 +92,7 @@ cd /content/ToolForge
 
 | 阶段 | 进度条的计数方式 | 实时指标 |
 | --- | --- | --- |
-| `Eval` | 默认原模型预测 2,400 条，SFT 后预测 1,200 条。每个推理批次完成后更新 | 整轮平均速度、预计剩余时间、当前划分的已完成条数及累计逐字符准确率 EM |
+| `Eval` | 默认原模型和 SFT 后的模型各预测 1,200 条。每个推理批次完成后更新 | 整轮平均速度、预计剩余时间、当前划分的已完成条数及累计逐字符准确率 EM |
 | `Train` | 优化器更新步，梯度累积的多个小批次合并计一步 | 训练速度、预计剩余时间、最近一次记录的 Loss 和学习率。默认每 5 步记录，试跑每步记录 |
 | `Valid` | 每轮训练结束后的验证批次数 | 验证速度、预计剩余时间、验证结束时的平均 Loss |
 
@@ -166,7 +166,7 @@ OOD 按工具名定义。随机预留约 15% 的目标工具名，训练集、�
 
 `evaluate` 只在 `id_test`、`ood_test` 和 `no_call_test` 上做生成评测。旧配置的 `inference.splits` 若含 `validation`，脚本会提示并跳过。vLLM 默认贪心解码，保存原始预测、参考、停止原因和各项布尔指标。汇总按测试集和 shot 数分别取平均。
 
-- 原模型按 `inference.shots` 评测，默认 0-shot 和 3-shot。示例固定为训练集中满足长度预算的前几条完整对话。使用 `run` 时需保留 0-shot 作为对照。
+- 原模型默认只做 0-shot 评测（`inference.shots: [0]`）。如需复现早期的 3-shot 基线，可显式配置 `[0, 3]`。少样本示例取自训练集中满足长度预算的前几条完整对话。
 - 指定 `--model` 加载 LoRA 或全参数 SFT 导出时，只做 0-shot，不读取训练集示例。`--baseline` 仅对比相同测试集的 0-shot 结果。
 
 No-call 整体准确率按全部样本计算。终端、W&B 和报告同时展示两类结果，`summary.json` 中按类型汇总到 `no_call_by_type`。逐条预测保留 `no_call_type`、`query`、`candidate_tool_names` 和 `donor_id`。工具不匹配样本的 `original_tool_names` 是原候选列表，可能包含干扰项。
