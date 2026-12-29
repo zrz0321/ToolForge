@@ -6,6 +6,8 @@
 
 已有 `sft-lora-v2`、`sft-lora-v3-b4` 两组适配器时，按 [Step 5.1 指南](Step5.md) 运行 `./colab/runtime.sh passk --name passk-256`。沿用已有归档。
 
+**Step 5.3 单卡 GRPO** 复用原归档、`sft-lora-v2` 和 `step4-all`。恢复环境后，在空闲的 L4 终端执行 `./colab/runtime.sh grpo --name grpo-v2-smoke --smoke`。首次运行会用 uv 准备独立的临时环境并检查依赖，需能访问 PyPI。通过后执行 `./colab/runtime.sh grpo --name grpo-v2 --evaluate`，评测自动对照 `eval-lora-v2`。详见 [显存检查与断点恢复](Step5.md#step-53--单卡-grpo-实验)。
+
 ## 从 Colab 终端运行
 
 默认入口为 [colab/runtime.sh](../colab/runtime.sh)。整套实验都可以在 Bash 终端运行。本地只需编写和同步代码，无需安装依赖或下载模型。每次切换运行时后，在 Colab 的「文件」面板挂载 Google Drive 并完成授权，然后通过 Git 将代码同步到 `/content/ToolForge`。
@@ -154,7 +156,7 @@ cd /content/ToolForge
 | 划分 | 数量 | 用途和限制 |
 | --- | ---: | --- |
 | `sft_train` | 2,000 | 固定的 xLAM 正样本池，供原模型 few-shot 评测和 SFT 构造训练样本 |
-| `preference_pool` | 1,000 | 与 SFT 和正式测试分开，Step 5.1 默认用前 256 条做 Pass@k 采样分析 |
+| `preference_pool` | 1,000 | 与 SFT 和正式测试分开。Step 5.1 用前 256 条做 Pass@k，Step 5.3 用整池构造 GRPO 训练集 |
 | `validation` | 200 | 仅在每轮 SFT 结束时计算验证损失（`eval_loss`） |
 | `id_test` | 500 | 所有目标工具名在训练答案中出现过 |
 | `ood_test` | 500 | 所有目标工具名来自预留集合，训练提示和答案均未出现 |

@@ -105,3 +105,7 @@ What is the weather in Shanghai?
 ### Step 5.2 · 固定逐字符二值奖励
 
 首轮 GRPO 将使用固定的 `exact_match_v1` 规则。解码后的回答与参考文本逐字符相同得 1 分，其他回答得 0 分。两类 No-call 的参考文本均为 `<no_call/>`。奖励在 CPU 计算，优先在 L4 上试跑 LoRA 训练。
+
+### Step 5.3 · 单卡 GRPO 实验
+
+以预热 LoRA-v2 初始化策略，冻结另一份 v2 适配器作为 KL 参考。用 vLLM 在线采样，使用 verl 核心算法更新 LoRA。在 900 条工具调用、50 条无可用工具和 50 条日常问答上训练一轮。以原有 1,200 题零样本贪心评测对照预热 v2 和全量 SFT v3。

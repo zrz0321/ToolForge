@@ -1,4 +1,4 @@
-"""Single-GPU Step 4 LoRA checkpoints, separate from completed Drive runs."""
+"""Single-GPU LoRA checkpoints, separate from completed Drive runs."""
 
 import json
 import re
@@ -46,6 +46,8 @@ def resume_spec(spec):
 
 
 def files(spec):
+    if spec.get("kind") == "grpo-v1":
+        return FILES | {"rollouts.jsonl"}
     return FILES if spec["bf16"] else FILES | {"scaler.pt"}
 
 
@@ -85,7 +87,7 @@ def restore(name, local, spec):
             with ZipFile(archive) as bundle:
                 meta = json.loads(bundle.read("toolforge.json"))
                 if resume_spec(meta["spec"]) != resume_spec(spec):
-                    raise ValueError("Checkpoint training data, precision or SFT settings differ")
+                    raise ValueError("Checkpoint training data, precision or training settings differ")
                 if json.loads(bundle.read("trainer_state.json"))["global_step"] != step:
                     raise ValueError("Unexpected checkpoint step")
                 # A partial extraction cannot affect another attempt or the original files.

@@ -32,6 +32,21 @@ passk:
   comparison_temperature: 1.0  # Only used with --temperature-baseline (override with --temperature)
   top_p: 0.95
   seed: 42  # Sampling only. The top-level seed is part of the frozen data split.
+grpo:
+  initial_run: sft-lora-v2
+  qa_run: step4-all  # Reuse only the new direct QA prompts, never v3 weights.
+  group_size: 8
+  prompts_per_step: 8  # One fresh on-policy batch, gradients accumulated one response at a time.
+  temperature: 1.0
+  top_p: 0.95
+  max_num_seqs: 4
+  gpu_memory_utilization: 0.35  # vLLM shares the GPU with the actor.
+  learning_rate: 0.000005
+  kl_coef: 0.01
+  clip_ratio: 0.2
+  max_grad_norm: 1.0
+  checkpoint_steps: 10
+  seed: 42
 sft:
   mode: lora
   max_length: 4096

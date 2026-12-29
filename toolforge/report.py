@@ -179,7 +179,7 @@ def passk_report(summary):
     )
 
 
-def curve(title, history, series):
+def curve(title, history, series, xlabel="优化器更新步"):
     values = {}
     for key, label, color in series:
         points = [(int(r["step"]), r[key]) for r in history if "step" in r
@@ -208,7 +208,30 @@ def curve(title, history, series):
                        f'<title>{label} · step {step} · {value:.6g}</title></circle>')
     return (f'<section><h2>{title}</h2><p>{"".join(legend)}</p>'
             f'<svg viewBox="0 0 930 260" role="img" aria-label="{title}">'
-            f'{"".join(svg)}<text x="490" y="255" text-anchor="middle">优化器更新步</text></svg></section>')
+            f'{"".join(svg)}<text x="490" y="255" text-anchor="middle">{xlabel}</text></svg></section>')
+
+
+def grpo_report(metrics):
+    history = metrics["history"]
+    prompts = int(metrics["processed_prompts"])
+    updates = int(metrics["optimizer_updates"])
+    n = int(metrics["group_size"])
+    reward = sum(row["mean_reward"] * row["prompts"] for row in history) / prompts
+    mixed = sum(row["mixed_group_rate"] * row["prompts"] for row in history) / prompts
+    mode = "显存试跑" if metrics["smoke"] else "在线训练"
+    return (
+        f'<section><h2>{mode} · {escape(metrics["gpu"])}</h2>'
+        f'{prompts:,} 道题 × {n} 次采样 · {len(history)} 个批次 · {updates} 次参数更新'
+        f'<p>平均逐字符奖励 {reward:.2%} · 有对有错 {mixed:.2%} · 跳过 {len(history)-updates} 个批次</p>'
+        f'<p>训练进程 PyTorch 峰值分配 {metrics["actor_peak_allocated_gib"]:.2f} GiB · '
+        f'估算整卡峰值 {metrics["estimated_peak_gib"]:.2f} GiB</p>'
+        '<p>曲线来自训练期间的随机采样。正式测试集的贪心解码结果见独立评测报告。</p></section>'
+        + curve("逐字符奖励与组内差异", history,
+                [("mean_reward", "平均奖励", BLUE), ("mixed_group_rate", "有对有错", GREEN)], "采样批次")
+        + curve("相对冻结 v2 的 KL", history, [("kl", "KL", ORANGE)], "采样批次")
+        + curve("裁剪前梯度范数", history, [("grad_norm", "梯度范数", BLUE)], "采样批次")
+        + curve("估算整卡显存峰值", history, [("estimated_peak_gib", "GiB", GREEN)], "采样批次")
+    )
 
 
 def training(metrics):
@@ -264,8 +287,13 @@ def write_report(path):
             title = "生成评测"
             body = evaluation(summary)
     else:
-        title = "SFT 训练"
-        body = training(read_json(path / "metrics.json"))
+        metrics = read_json(path / "metrics.json")
+        if metrics.get("task") == "grpo":
+            title = "GRPO 训练"
+            body = grpo_report(metrics)
+        else:
+            title = "SFT 训练"
+            body = training(metrics)
     output = path / "report.html"
     output.write_text(
         f'<!doctype html><html lang="zh-CN"><meta charset="utf-8">'

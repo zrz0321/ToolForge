@@ -21,6 +21,9 @@ Usage: ./colab/runtime.sh COMMAND [OPTIONS]
                            Sample v2 and v3 on the preference pool and compare exact-match Pass@k
   passk --name PREFIX --temperature-baseline STAGE [--temperature T]
                            Re-sample only the baseline adapter and compare temperatures
+  grpo-setup               Use uv to prepare and verify the separate Colab GRPO environment
+  grpo --name NAME [--smoke | --evaluate] [--limit N] [--resume-from NAME]
+                           Train LoRA-v2 with online GRPO on one GPU and save to Drive
   train --name NAME [--micro-batch-size N] [--train-data STAGE] [--resume-from NAME]
                            Use --train-data step4-all for full-dataset SFT from the base model
   report NAME              Render an offline HTML report for a saved stage
@@ -34,13 +37,13 @@ action=${1:-help}
 case "$action" in
     help|-h|--help) usage; exit 0 ;;
     report) shift; exec python3 -B -m toolforge.report "$@" ;;
-    build|pack|restore|check|prepare-step4|run|train|evaluate|passk|sync|python) shift ;;
+    build|pack|restore|check|prepare-step4|run|train|evaluate|passk|grpo-setup|grpo|sync|python) shift ;;
     *) usage >&2; exit 2 ;;
 esac
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     case "$action" in
         run|sync) exec python3 -B -m toolforge.experiment "$action" --help ;;
-        train|evaluate|passk) exec python3 -B -m "toolforge.$action" --help ;;
+        train|evaluate|passk|grpo) exec python3 -B -m "toolforge.$action" --help ;;
         build) exec python3 -B -m toolforge.prepare --help ;;
         prepare-step4) exec python3 -B -m toolforge.step4 --help ;;
         *) usage; exit 0 ;;
@@ -65,6 +68,33 @@ uv="$rt/bootstrap/bin/uv"
 drive="${TOOLFORGE_DRIVE:-/content/drive/MyDrive/ToolForge}"
 export TOOLFORGE_DRIVE="$drive"
 archive=toolforge-runtime.tar.gz
+
+setup_grpo() {
+    local deps=colab/grpo-requirements.txt
+    local key
+    key=$(cat "$rt/uv.lock" "$deps" pyproject.toml | sha256sum | cut -c1-16)
+    local env="/content/toolforge-grpo-$key"
+    grpo_python="$env/bin/python"
+    export UV_PROJECT_ENVIRONMENT="$env"
+    if [[ ! -f "$env/.ready" ]]; then
+        echo "Preparing a separate GRPO environment at $env ..."
+        if [[ ! -f "$env/.copied" ]]; then
+            # A retry can finish a previously interrupted package copy at the same path.
+            if [[ ! -x "$grpo_python" || ! -f "$env/pyvenv.cfg" ]]; then
+                "$uv" venv --python "$python" "$env"
+            fi
+            # Avoid a second CUDA download. Never hardlink writable packages to the archive.
+            cp -a --reflink=auto "$rt/.venv/lib/python3.11/site-packages/." "$env/lib/python3.11/site-packages/"
+            touch "$env/.copied"
+        fi
+        "$uv" pip install --python "$grpo_python" --no-cache -r pyproject.toml -r "$deps"
+        "$uv" pip check --python "$grpo_python"
+        "$uv" pip freeze --python "$grpo_python" > "$env/installed.txt"
+        "$grpo_python" -u -m toolforge.grpo_policy
+        touch "$env/.ready"
+    fi
+    echo "GRPO environment ready at $env"
+}
 
 check_runtime() {
     cmp pyproject.toml "$rt/pyproject.toml" || {
@@ -127,7 +157,7 @@ case "$action" in
         export HF_HUB_OFFLINE=1
         check_runtime
         ;;
-    prepare-step4|run|sync|train|evaluate|passk|python)
+    prepare-step4|run|sync|train|evaluate|passk|grpo-setup|grpo|python)
         if [[ ! -x "$python" ]]; then
             echo "Runtime missing. Run ./colab/runtime.sh restore first." >&2
             exit 1
@@ -138,6 +168,13 @@ case "$action" in
         fi
         export HF_HUB_OFFLINE=1
         case "$action" in
+            grpo-setup|grpo)
+                setup_grpo
+                if [[ "$action" == grpo ]]; then
+                    export VLLM_USE_V1=1 VLLM_ENABLE_V1_MULTIPROCESSING=1
+                    exec "$grpo_python" -u -m toolforge.grpo "$@"
+                fi
+                ;;
             run|sync) exec "$python" -u -m toolforge.experiment "$action" "$@" ;;
             train|evaluate|passk) exec "$python" -u -m "toolforge.$action" "$@" ;;
             python) exec "$python" "$@" ;;

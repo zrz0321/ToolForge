@@ -1,8 +1,10 @@
 # ToolForge
 
-## 当前进度 · Step 5.1 已取得 v2 采样结果，下一轮比较温度 0.7 与 1.0
+## 当前进度 · Step 5.3 单卡 GRPO 已接入，待 L4 试跑
 
-LoRA-v2 在偏好池的 256 题上各采样 8 次，Pass@1 为 **71.97%**，Pass@8 为 **81.64%**。其中 57 题（22.27%）有对有错，在逐字符二值奖励下能产生组内差异。见 [v2 采样分析](docs/Step5.md#v2-采样结果)。
+LoRA-v2 从温度 0.7 升至 1.0 后，组内有对有错的题目从 **57 题增至 79 题**。Pass@1 下降 1.86 个百分点，Pass@8 净增 5 题。首轮 GRPO 从 v2 出发，使用温度 1.0 采样，正式评测继续用零样本贪心解码。见 [温度对比结果](docs/Step5.md#单模型温度对比)。
+
+在偏好池同一批 256 题上各采样 8 次，v2 和 v3 的 Pass@1 分别为 **71.97% 和 80.81%**，Pass@8 分别为 **81.64% 和 89.06%**。v3 在 25 道 v2 全错的题上至少答对一次，同时有 6 道题仅 v2 命中。见 [同温度采样对照](docs/Step5.md#同温度采样对照)。
 
 `sft-lora-v3-b4` 在 NVIDIA L4 上完成一轮训练，共 2,124 次更新，耗时约 1 小时 57 分。1,200 条测试样本中有 **1,042 条逐字符匹配（86.83%）**。ID 为 84.8%，OOD 为 83.8%，No-call 为 99.5%。
 
@@ -26,31 +28,38 @@ LoRA-v2 在偏好池的 256 题上各采样 8 次，Pass@1 为 **71.97%**，Pass
   - [x] 复核 158 条逐字符不匹配的输出，细分 83 条同类型值差异，定位唯一一次 No-call 误调用
 - [ ] 对照原问题和工具定义，复核参数值差异是否影响调用结果
 - [ ] 核对 Drive 上的最终适配器和检查点
-- [ ] Step 5.1 · [Pass@k 和组内奖励差异](docs/Step5.md)
+- [x] Step 5.1 · [Pass@k 和组内奖励差异](docs/Step5.md)
   - [x] 实现配对采样、逐字符计分、对比报告与分阶段保存，通过本地模拟测试
   - [x] 核对 `passk-256-v2` 的 2,048 次采样汇总和组内奖励分布
+  - [x] 核对 `passk-256-v3` 的 2,048 次采样汇总、两版 Pass@1 至 Pass@8 和配对命中情况
   - [x] 支持复用已保存的单模型采样，按题对照两个温度的结果
-  - [ ] [提高 v2 采样温度至 1.0](docs/Step5.md#单模型温度对比)，检查全错题和全对题的变化
-  - [ ] 核对 `passk-256-v3` 的 2,048 次采样汇总和两版配对命中情况
-  - [ ] 分析 Pass@1 到 Pass@8、有对有错的题目占比和反复答错的样本
+  - [x] 核对 `passk-256-t10-v2` 的 2,048 次采样汇总和温度变化前后的答对次数分布
+- [ ] 结合逐题采样记录复核温度 0.7 下两版均未命中的 22 道题
 - [x] Step 5.2 · [固定逐字符二值奖励](docs/Step5.md#step-52--固定逐字符二值奖励)，已用 v2、v3 共 2,400 条预测核对
-- [ ] Step 5.3 · 接入 verl，在 L4 上验证采样、反向传播与优化器更新的显存峰值
+- [ ] Step 5.3 · [单卡 GRPO 实验](docs/Step5.md#step-53--单卡-grpo-实验)
+  - [x] 接入 verl 核心算法、vLLM 在线采样、LoRA 更新、Drive 续训与自动评测，通过本地模拟测试
+  - [ ] 在 Colab 验证独立依赖环境，在 L4 上完成两次参数更新并记录显存
+  - [ ] 完成 1,000 题训练，对照 v2 和 v3 的 ID、OOD 和两类 No-call 结果
 
 ### 如何进行实验
 
-在 Colab 挂载 Drive 并通过 Git 同步代码。等当前 GPU 任务结束，再运行下面的温度对比。仅在新运行时执行 `restore`。
+在 Colab L4 挂载 Drive、用 Git 同步代码。确认 `MyDrive/ToolForge/runs/` 中保留了 `sft-lora-v2`、`step4-all` 和 `eval-lora-v2`。在终端执行以下命令。
 
 ```bash
 cd /content/ToolForge
-./colab/runtime.sh restore
-./colab/runtime.sh passk --name passk-256-t10 --temperature-baseline passk-256-v2 --temperature 1.0
+test -x /content/toolforge-runtime/.venv/bin/python || ./colab/runtime.sh restore
+./colab/runtime.sh grpo --name grpo-v2-smoke --smoke
 ```
 
-上述命令复用 v2 在温度 0.7 下的记录，只新增 2,048 次 v2 生成。温度对比报告保存在 `MyDrive/ToolForge/runs/passk-256-t10-v2/report.html`。原来的 v2 和 v3 对照实验见 [Step 5.1 运行指南](docs/Step5.md)。
+首次运行自动用 uv 准备独立环境，需要联网，无需重新打包或下载模型。试跑显示 `2 updates` 且整卡估计剩余约 2 GiB 后，从原始 v2 正式训练并评测。
 
-新采样的每条回答会保存 `reward`，与已有的 `metrics.exact_match` 一一对应。评分在 CPU 完成，沿用现有环境。已采样的数据无需为此重跑。
+```bash
+./colab/runtime.sh grpo --name grpo-v2 --evaluate
+```
 
-上轮零样本测试报告在 `MyDrive/ToolForge/runs/eval-lora-v3-b4/report.html`。可按 [Step 4 结果复核指南](docs/Step4.md#46--复核评测结果) 读取已有记录。
+训练和评测报告分别在 Drive 的 `runs/grpo-v2/report.html`、`runs/grpo-v2-eval/report.html`。正式训练每 10 个采样批次保存一次检查点。[显存调整、断点恢复与单独评测](docs/Step5.md#step-53--单卡-grpo-实验)。
+
+上轮报告可直接下载查看。温度实验在 `runs/passk-256-t10-v2/report.html`，全量 SFT 零样本测试在 `runs/eval-lora-v3-b4/report.html`。详见 [Step 5.1 运行指南](docs/Step5.md) 和 [Step 4 结果复核指南](docs/Step4.md#46--复核评测结果)。
 
 从头复现实验时，按 [Step 4 操作指南](docs/Step4.md) 在 CPU 上准备全量数据，再切换 GPU 训练。默认使用的 No Robots 仅限非商业用途。
 
@@ -163,3 +172,7 @@ What is the weather in Shanghai?
 ### Step 5.2 · 固定逐字符二值奖励
 
 首轮 GRPO 将使用固定的 `exact_match_v1` 规则。解码后的回答与参考文本逐字符相同得 1 分，其他回答得 0 分。两类 No-call 的参考文本均为 `<no_call/>`。奖励在 CPU 计算，优先在 L4 上试跑 LoRA 训练。
+
+### Step 5.3 · 单卡 GRPO 实验
+
+以预热 LoRA-v2 初始化策略，冻结另一份 v2 适配器作为 KL 参考。用 vLLM 在线采样，使用 verl 核心算法更新 LoRA。在 900 条工具调用、50 条无可用工具和 50 条日常问答上训练一轮。以原有 1,200 题零样本贪心评测对照预热 v2 和全量 SFT v3。
