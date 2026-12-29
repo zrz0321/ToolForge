@@ -23,6 +23,14 @@ inference:
   max_new_tokens: 512
   batch_size: 32
   gpu_memory_utilization: 0.85
+passk:
+  v2_run: sft-lora-v2
+  v3_run: sft-lora-v3-b4
+  limit: 256  # Same prefix of the shuffled preference_pool for both adapters
+  n: 8  # Independent draws per prompt. Report every k from 1 through n.
+  temperature: 0.7
+  top_p: 0.95
+  seed: 42  # Sampling only. The top-level seed is part of the frozen data split.
 sft:
   mode: lora
   max_length: 4096

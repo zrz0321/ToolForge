@@ -212,7 +212,7 @@ def main():
     settings.update(plan)
     micro = settings["train_batch_size"]
     accumulation = settings["gradient_accumulation_steps"]
-    settings["training_mix"] = describe_mix(selected)
+    settings["training_mix"] = describe_mix(selected, log=not full_dataset)
     if args.smoke and micro > 1:
         print(f"Smoke test: {len(records)} longest training examples, "
               f"up to {len(records[0]['input_ids'])} tokens", flush=True)

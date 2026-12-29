@@ -94,6 +94,61 @@ def evaluation(summary):
     return result
 
 
+def passk_report(summary):
+    settings = summary["sampling"]
+    n, total = settings["n"], settings["limit"]
+    models = summary["models"]
+    labels = {"v2": BLUE, "v3": GREEN}
+    legend = " ".join(
+        f'<span class="legend" style="border-color:{labels[label]}">{label} · {escape(stats["adapter_run"])}</span>'
+        for label, stats in models.items()
+    )
+    header = (f'<p>preference_pool · {total:,} 道工具调用题 × 每题 {n} 次 · 零样本 · '
+              f'温度 {settings["temperature"]:g} · top-p {settings["top_p"]:g} · 种子 {settings["seed"]}</p>')
+
+    def compare(title, key):
+        series = "".join(score_bar(stats[key], labels[label]) for label, stats in models.items())
+        change = ""
+        if "v3" in models:
+            delta = models["v3"][key] - models["v2"][key]
+            change = f'<span class="change">{100 * delta:+.2f} pp</span>'
+        return (f'<div class="score"><div>{title}</div>'
+                f'<div class="series">{series}</div>{change}</div>')
+
+    scores = "".join(compare(f"Pass@{k}", f"pass@{k}") for k in range(1, n + 1))
+    detail = "".join(compare(title, key) for key, title in [
+        ("mixed_group_rate", "有对有错"), ("all_correct_rate", "全部正确"),
+        ("all_wrong_rate", "全部错误"), ("unique_response_rate", "不同回答占比"),
+        ("format_valid", "格式合规"), ("tool_sequence_match", "工具序列匹配"), ("length_limit", "截断"),
+    ])
+    hist = []
+    for c in range(n + 1):
+        cells = [f"<th>{c} / {n}</th>"]
+        for label, stats in models.items():
+            count = stats["correct_histogram"][c]
+            cells.extend([f"<td>{count}</td>", bar(count / total, labels[label])])
+        hist.append(f'<tr>{"".join(cells)}</tr>')
+    columns = "".join(f"<th>{label} 题数</th><th>占比</th>" for label in models)
+    repeats = " · ".join(f'{label} {stats["identical_all_wrong_count"]} 题' for label, stats in models.items())
+    gains = " · ".join(f'{label} {100 * stats["pass_gain"]:+.2f} pp' for label, stats in models.items())
+    paired = ""
+    if pair := summary.get("paired"):
+        paired = (f'<p>两版都命中 {pair["both"]} 题 · 仅 v2 命中 {pair["v2_only"]} 题 · '
+                  f'仅 v3 命中 {pair["v3_only"]} 题 · 两版均未命中 {pair["neither"]} 题</p>')
+    note = "右侧为 v3 相对 v2 的变化，pp 表示百分点。" if "v3" in models else ""
+    return (
+        f'<section><h2>逐字符匹配 · 至少一次正确的概率</h2>{header}<p>{legend}{note}</p>'
+        f'<div class="scores">{scores}</div><p>Pass@{n} − Pass@1　{gains}</p>{paired}'
+        f'<p>按题平均所有 k 次采样组合的命中率。Pass@1 估计随机采样一次的准确率。'
+        f'Pass@{n} 只要求有一次正确，实际使用时仍需从候选回答中选出正确答案。</p></section>'
+        f'<section><h2>每题答对次数分布</h2><table><thead><tr><th>答对次数</th>{columns}</tr></thead>'
+        f'<tbody>{"".join(hist)}</tbody></table><p>全错且每次回答相同　{repeats}</p></section>'
+        f'<section><h2>组内差异与生成质量</h2><p>{legend}</p><div class="scores">{detail}</div>'
+        f'<p>有对有错的题在逐字符二值奖励下有组内奖励差异。不同回答占比为每题不同原文数除以 {n} 后取平均。'
+        '重复输出也参与评分。格式、工具序列及截断按全部回答统计。</p></section>'
+    )
+
+
 def curve(title, history, series):
     values = {}
     for key, label, color in series:
@@ -171,8 +226,13 @@ def training(metrics):
 
 def write_report(path):
     if (path / "summary.json").is_file():
-        title = "生成评测"
-        body = evaluation(read_json(path / "summary.json"))
+        summary = read_json(path / "summary.json")
+        if summary.get("task") == "passk":
+            title = "Pass@k"
+            body = passk_report(summary)
+        else:
+            title = "生成评测"
+            body = evaluation(summary)
     else:
         title = "SFT 训练"
         body = training(read_json(path / "metrics.json"))

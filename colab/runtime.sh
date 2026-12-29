@@ -17,6 +17,8 @@ Usage: ./colab/runtime.sh COMMAND [OPTIONS]
                            Baseline, SFT and comparison, auto-saving each stage
   evaluate --name NAME [--model EXPORT]
                            Evaluate on test sets (zero-shot by default) and save to Drive
+  passk --name PREFIX [--limit N] [--reuse-v2 NAME]
+                           Sample v2 and v3 on the preference pool and compare exact-match Pass@k
   train --name NAME [--micro-batch-size N] [--train-data STAGE] [--resume-from NAME]
                            Use --train-data step4-all for full-dataset SFT from the base model
   report NAME              Render an offline HTML report for a saved stage
@@ -30,13 +32,13 @@ action=${1:-help}
 case "$action" in
     help|-h|--help) usage; exit 0 ;;
     report) shift; exec python3 -B -m toolforge.report "$@" ;;
-    build|pack|restore|check|prepare-step4|run|train|evaluate|sync|python) shift ;;
+    build|pack|restore|check|prepare-step4|run|train|evaluate|passk|sync|python) shift ;;
     *) usage >&2; exit 2 ;;
 esac
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     case "$action" in
         run|sync) exec python3 -B -m toolforge.experiment "$action" --help ;;
-        train|evaluate) exec python3 -B -m "toolforge.$action" --help ;;
+        train|evaluate|passk) exec python3 -B -m "toolforge.$action" --help ;;
         build) exec python3 -B -m toolforge.prepare --help ;;
         prepare-step4) exec python3 -B -m toolforge.step4 --help ;;
         *) usage; exit 0 ;;
@@ -123,7 +125,7 @@ case "$action" in
         export HF_HUB_OFFLINE=1
         check_runtime
         ;;
-    prepare-step4|run|sync|train|evaluate|python)
+    prepare-step4|run|sync|train|evaluate|passk|python)
         if [[ ! -x "$python" ]]; then
             echo "Runtime missing. Run ./colab/runtime.sh restore first." >&2
             exit 1
@@ -135,7 +137,7 @@ case "$action" in
         export HF_HUB_OFFLINE=1
         case "$action" in
             run|sync) exec "$python" -u -m toolforge.experiment "$action" "$@" ;;
-            train|evaluate) exec "$python" -u -m "toolforge.$action" "$@" ;;
+            train|evaluate|passk) exec "$python" -u -m "toolforge.$action" "$@" ;;
             python) exec "$python" "$@" ;;
         esac
         ;;

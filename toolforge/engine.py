@@ -21,7 +21,7 @@ def decode_completion(tokenizer, ids):
 
 
 class BatchEngine:
-    def __init__(self, model, settings, seed, adapter=None):
+    def __init__(self, model, settings, seed, adapter=None, *, extra_adapters=()):
         import torch
         from transformers import AutoTokenizer
         from vllm import LLM, SamplingParams
@@ -29,12 +29,18 @@ class BatchEngine:
 
         self.tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
         self.max_input = settings["max_model_len"] - settings["max_new_tokens"]
-        self.adapter = None
+        self.adapters = {}
         options = {}
         if adapter is not None:
-            rank = read_json(adapter / "adapter_config.json")["r"]
+            paths = (adapter, *extra_adapters)
+            rank = max(read_json(path / "adapter_config.json")["r"] for path in paths)
             options = {"enable_lora": True, "max_lora_rank": max(16, rank)}
-            self.adapter = LoRARequest("toolforge", 1, str(adapter.resolve()))
+            # vLLM caches LoRA weights by ID. Only one adapter is active per batch.
+            self.adapters = {
+                path: LoRARequest(f"toolforge-{i}", i, str(path.resolve()))
+                for i, path in enumerate(paths, 1)
+            }
+        self.adapter = self.adapters.get(adapter)
 
         if not torch.cuda.is_available():
             raise RuntimeError("vLLM inference requires a GPU runtime")
@@ -50,21 +56,42 @@ class BatchEngine:
             stop_token_ids=[self.tokenizer.eos_token_id],
         )
 
-    def generate(self, prompts):
+    def _inputs(self, prompts):
         inputs = []
         for text in prompts:
             ids = encode(self.tokenizer, text)
             if len(ids) > self.max_input:
                 raise ValueError(f"Prompt of {len(ids)} tokens exceeds budget {self.max_input}")
             inputs.append({"prompt_token_ids": ids})
-        outputs = self.llm.generate(
-            inputs, self.sampling, lora_request=self.adapter, use_tqdm=False,
-        )
+        return inputs
+
+    def _generate(self, inputs, sampling, adapter):
+        outputs = self.llm.generate(inputs, sampling, lora_request=adapter, use_tqdm=False)
+        if len(outputs) != len(inputs):
+            raise ValueError("vLLM returned an incomplete batch")
         results = []
         for item in outputs:
-            candidate = item.outputs[0]
+            candidate, = item.outputs
             results.append(Generation(
                 decode_completion(self.tokenizer, candidate.token_ids),
                 candidate.finish_reason, len(candidate.token_ids),
             ))
         return results
+
+    def generate(self, prompts):
+        return self._generate(self._inputs(prompts), self.sampling, self.adapter)
+
+    def sample(self, prompts, adapter, *, n, seed, temperature, top_p):
+        """Draw n completions per prompt, with explicit, distinct seeds in request order."""
+        from vllm import SamplingParams
+
+        inputs = [dict(item) for item in self._inputs(prompts) for _ in range(n)]
+        params = [
+            SamplingParams(
+                seed=seed + i, temperature=temperature, top_p=top_p,
+                max_tokens=self.sampling.max_tokens, stop_token_ids=[self.tokenizer.eos_token_id],
+            )
+            for i in range(len(inputs))
+        ]
+        results = self._generate(inputs, params, self.adapters[adapter])
+        return [results[i:i + n] for i in range(0, len(results), n)]

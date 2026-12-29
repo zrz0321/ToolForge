@@ -124,18 +124,21 @@ def finish_run(path):
         raise
 
 
+def runtime_hashes():
+    return {
+        "protocol_sha256": digest(ROOT / "toolforge/protocol.py"),
+        "manifest_sha256": digest(DATA / "manifest.json"),
+        "uv_lock_sha256": digest(HOME / "uv.lock"),
+    }
+
+
 def new_run(name, config):
     import yaml
 
     path = check_new_run(name)
     path.mkdir(parents=True, exist_ok=False)
     (path / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-    write_json(path / "metadata.json", {
-        "git_commit": revision(),
-        "protocol_sha256": digest(ROOT / "toolforge/protocol.py"),
-        "manifest_sha256": digest(DATA / "manifest.json"),
-        "uv_lock_sha256": digest(HOME / "uv.lock"),
-    })
+    write_json(path / "metadata.json", {"git_commit": revision(), **runtime_hashes()})
     return path
 
 

@@ -109,10 +109,11 @@ def training_rows(config, tokenizer):
     return mix_rows(train, unavailable, questions, config["seed"], fits)
 
 
-def describe_mix(rows):
+def describe_mix(rows, *, log=True):
     counts = Counter(r.get("no_call_type", "positive") for r in rows)
     stats = {key: counts[key] for key in ("positive", "unavailable", "direct_qa")}
-    print("SFT examples:", compact(stats), flush=True)
+    if log:
+        print("SFT examples:", compact(stats), flush=True)
     return stats
 
 

@@ -97,7 +97,7 @@ class Step4Tests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        stack.enter_context(redirect_stdout(io.StringIO()))
+        self.output = stack.enter_context(redirect_stdout(io.StringIO()))
         stack.enter_context(redirect_stderr(io.StringIO()))
         self.runs = home / "runs"
         self.drive = home / "drive"
@@ -255,6 +255,8 @@ class Step4Tests(unittest.TestCase):
         step4.prepare(self.cfg, "step4-all")
         args = ["--train-data", "step4-all"]
         modules, probe = self.mock_training("--name", "v3", *args)
+        self.assertNotIn("SFT examples:", self.output.getvalue())
+        self.assertIn("(10100 train, 1 validation)", self.output.getvalue())
         modules["peft"].PeftModel.from_pretrained.assert_not_called()
         modules["peft"].get_peft_model.assert_called_once()
         self.assertEqual(len(probe.call_args.args[1]), 10100)
@@ -269,6 +271,8 @@ class Step4Tests(unittest.TestCase):
         self.assertEqual(opts["warmup_ratio"], 0.05)
         metrics = common.read_json(self.drive / "runs/v3/metrics.json")
         self.assertEqual(metrics["training_mix"], {"positive": 9090, "unavailable": 505, "direct_qa": 505})
+        manifest = common.read_json(self.drive / "runs/step4-all/training_manifest.json")
+        self.assertEqual(manifest["stats"]["mix"], metrics["training_mix"])
         self.assertFalse(metrics["training_data"]["warm_start"])
 
         # Exercise the real Drive callback with synthetic files from the mock Trainer.
@@ -284,6 +288,7 @@ class Step4Tests(unittest.TestCase):
         self.cfg["sft"]["lora"].update(target_vram_gib=23, vram_reserve_mib=64)
         with patch.object(common, "RUNS", self.runs.parent / "new-runtime"):
             restored, probe = self.mock_training("--name", "resumed", *args, "--resume-from", "v3")
+        self.assertNotIn("SFT examples:", self.output.getvalue())
         probe.assert_not_called()
         opts = restored["trl"].SFTConfig.call_args.kwargs
         self.assertEqual((opts["per_device_train_batch_size"], opts["gradient_accumulation_steps"]), (2, 8))

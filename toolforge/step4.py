@@ -60,7 +60,7 @@ def baseline(config):
         replacements[source_id] = row
     warmup = [replacements.get(row["id"], row) for row in splits["sft_train"]]
     expected = {"positive": 1800, "unavailable": 100, "direct_qa": 100}
-    if len(replacements) != 200 or describe_mix(warmup) != expected:
+    if len(replacements) != 200 or describe_mix(warmup, log=False) != expected:
         raise ValueError("Expected the full v2 run with 1,800 + 100 + 100 examples")
     hashes.update(no_call_test_sha256=fingerprint, warmup_sha256=digest(negatives))
     return splits, tests, warmup, hashes
@@ -202,7 +202,7 @@ def prepare(config, name, use_all=True, audit=False):
         raise ValueError("Incomplete Step 4 training set")
     print(f"{name}: {len(rows):,} training examples", flush=True)
     stats["target_tools"] = validate(rows, splits, tests, held_out)
-    stats["mix"] = describe_mix(rows)
+    stats["mix"] = describe_mix(rows, log=not use_all)
     stats["new_qa_topics"] = dict(Counter(q["topic"] for q in questions))
     print("New QA", compact(qa["counts"]), compact(stats["new_qa_topics"]), flush=True)
     pilot = hashlib.sha256()

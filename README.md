@@ -1,8 +1,12 @@
 # ToolForge
 
-## 当前进度 · Step 4 待构建全量数据并训练
+## 当前进度 · Step 5.1 Pass@k 采样分析已实现，待在 Colab 运行
 
-Colab CPU 盘点得到 **33,969 条**可用样本。Step 4 从原始 Qwen3-1.7B 新建 LoRA，直接训练一轮。已生成的 10k 数据只用于抽查。Step 3 的 LoRA-v2 适配器留给后续 GRPO。
+下一轮用 LoRA-v2 和 LoRA-v3 分别回答偏好池中的同一批 256 道题，每题采样 8 次。重点观察 v2 有多少题同时出现正确和错误回答，判断逐字符二值奖励能为 GRPO 提供多少组内差异。
+
+`sft-lora-v3-b4` 在 NVIDIA L4 上完成一轮训练，共 2,124 次更新，耗时约 1 小时 57 分。1,200 条测试样本中有 **1,042 条逐字符匹配（86.83%）**。ID 为 84.8%，OOD 为 83.8%，No-call 为 99.5%。
+
+在需要调用工具的 1,000 条样本中，843 条逐字符匹配，862 条解析后相同，986 条工具序列匹配。[逐条复核](docs/Step4.md#逐条复核)发现，5 条人口增长预测中有 4 条把年增长率写成参考值的 1/100。另有两条请求出现经纬度对调。No-call 唯一一次误调用包含一次无关的体积换算。
 
 - [x] Step 1 · 整理 xLAM 数据，构造 Qwen3 工具调用对话模板
 - [x] Step 2 · 使用 vLLM 完成原始模型的 0-shot 和 3-shot 基线评测
@@ -13,35 +17,35 @@ Colab CPU 盘点得到 **33,969 条**可用样本。Step 4 从原始 Qwen3-1.7B 
   - [x] v2 使用 1,800 条正样本、100 条无可用工具样本和 100 条无需工具的问答
   - [x] 用新版 No-call 测试集复测原模型和 v1，完成三组对照
   - [x] [分析 v2 的 195 条工具序列匹配但逐字符不匹配的样本](docs/Step3.md)
-- [ ] Step 4 · [全量数据 LoRA SFT](docs/Step4.md)
+- [x] Step 4 · [全量数据 LoRA SFT](docs/Step4.md)
   - [x] 固定评测集，盘点训练池，构建 10k 样本并抽查公开问答
   - [x] 实现全量训练的 Drive 检查点保存与恢复，通过本地模拟测试
-  - [ ] 在 Colab CPU 上生成 `step4-all` 并保存至 Drive
-  - [ ] 在 Colab GPU 上训练 `sft-lora-v3`，确认检查点写入
-  - [ ] 完成 `eval-lora-v3` 的 1,200 条零样本评测
+  - [x] 构建全量训练集 `step4-all`
+  - [x] 在 L4 上完成 `sft-lora-v3-b4` 训练，每批 4 条，梯度累积 4 次
+  - [x] 核对 `eval-lora-v3-b4` 的 ID、OOD 和两类 No-call 零样本评测结果
+  - [x] 复核 158 条逐字符不匹配的输出，细分 83 条同类型值差异，定位唯一一次 No-call 误调用
+- [ ] 对照原问题和工具定义，复核参数值差异是否影响调用结果
+- [ ] 核对 Drive 上的最终适配器和检查点
+- [ ] Step 5.1 · [Pass@k 和组内奖励差异](docs/Step5.md)
+  - [x] 实现配对采样、逐字符计分、对比报告与分阶段保存，通过本地模拟测试
+  - [ ] 在 Colab 完成 v2、v3 各 2,048 次采样
+  - [ ] 分析 Pass@1 到 Pass@8、有对有错的题目占比和反复答错的样本
 
 ### 如何进行实验
 
-每次更换 Colab 运行时后，先挂载 Drive、用 Git 同步代码，再执行一次 `restore`。已经恢复的运行时跳过这一步。沿用 Step 3 归档，首次搭建环境见 [Colab 运行指南](docs/Colab.md)。
-
-在 CPU 上构建全量数据。保留 Drive 中的 `sft-lora-v2` 和 `eval-lora-v2`，用于还原前 2,000 条训练记录及核验测试集。默认使用的 No Robots 仅限非商业用途。
+在 Colab GPU 运行时挂载 Drive，通过 Git 同步代码。在新运行时执行一次 `restore`，已有环境时跳过该行。无需重新训练或打包。
 
 ```bash
 cd /content/ToolForge
 ./colab/runtime.sh restore
-./colab/runtime.sh prepare-step4 --all
+./colab/runtime.sh passk --name passk-256
 ```
 
-看到 `Saved to .../runs/step4-all` 后切换 GPU。训练与评测成功后自动同步到 `MyDrive/ToolForge/runs/`。
+打开 `MyDrive/ToolForge/runs/passk-256-v3/report.html` 查看两版对比。若中途断开，参考 [Step 5.1 运行指南](docs/Step5.md) 复用已完成的 v2。
 
-```bash
-cd /content/ToolForge
-./colab/runtime.sh restore
-./colab/runtime.sh train --name sft-lora-v3 --mode lora --train-data step4-all && \
-./colab/runtime.sh evaluate --name eval-lora-v3 --model /content/toolforge-runs/sft-lora-v3/export
-```
+上轮零样本测试报告在 `MyDrive/ToolForge/runs/eval-lora-v3-b4/report.html`。可按 [Step 4 结果复核指南](docs/Step4.md#46--复核评测结果) 读取已有记录。
 
-全量 LoRA 默认每 100 次更新保存一次训练状态，详见 [Step 4 操作指南](docs/Step4.md)。结果可在训练和评测目录内的 `report.html` 查看。
+从头复现实验时，按 [Step 4 操作指南](docs/Step4.md) 在 CPU 上准备全量数据，再切换 GPU 训练。默认使用的 No Robots 仅限非商业用途。
 
 [项目计划书原文](docs/ToolForge.md) · [Colab 运行指南](docs/Colab.md) · [实验配置](configs/experiment.yaml)
 
@@ -144,3 +148,7 @@ What is the weather in Shanghai?
 ### Step 4 · 全量数据 SFT
 
 从原始 Qwen3-1.7B 新建 LoRA，在全部可用训练数据上训练一轮。沿用 Step 3 的测试集和 OOD 预留工具，只做零样本评测。以逐字符匹配为主指标，另记录两类 No-call 正确率、误拒率、参数差异及训练成本。
+
+### Step 5.1 · Pass@k 采样分析
+
+用预留的偏好样本池比较预热和全量 LoRA 在相同问题上的随机采样表现。按逐字符匹配估计每题采样 k 次至少一次正确的概率，记录组内正确次数分布，作为设计 GRPO 实验的依据。保留原有零样本贪心评测作为正式测试。

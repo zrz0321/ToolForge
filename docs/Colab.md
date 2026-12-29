@@ -4,6 +4,8 @@
 
 已有 Step 3 归档时直接按 [Step 4 全量训练指南](Step4.md) 构建 `step4-all`，再从原始模型训练一轮。下面的预热命令仅用于复现 Step 3，预热权重留给后续 GRPO。
 
+已有 `sft-lora-v2`、`sft-lora-v3-b4` 两组适配器时，按 [Step 5.1 指南](Step5.md) 运行 `./colab/runtime.sh passk --name passk-256`。沿用已有归档。
+
 ## 从 Colab 终端运行
 
 默认入口为 [colab/runtime.sh](../colab/runtime.sh)。整套实验都可以在 Bash 终端运行。本地只需编写和同步代码，无需安装依赖或下载模型。每次切换运行时后，在 Colab 的「文件」面板挂载 Google Drive 并完成授权，然后通过 Git 将代码同步到 `/content/ToolForge`。
@@ -104,6 +106,7 @@ cd /content/ToolForge
 | 阶段 | 进度条的计数方式 | 实时指标 |
 | --- | --- | --- |
 | `Eval` | 默认原模型和 SFT 后的模型各预测 1,200 条。每个推理批次完成后更新 | 整轮平均速度、预计剩余时间、当前划分的已完成条数及累计逐字符准确率 EM |
+| `Pass@k` | 每个适配器默认 256 题 × 8 次生成 | 已完成的回答数、预计剩余时间、累计 Pass@1 和 Pass@8 |
 | `Train` | 优化器更新步，梯度累积的多个小批次合并计一步 | 训练速度、预计剩余时间、最近一次记录的 Loss 和学习率。默认每 5 步记录，试跑每步记录 |
 | `Valid` | 每轮训练结束后的验证批次数 | 验证速度、预计剩余时间、验证结束时的平均 Loss |
 
@@ -151,7 +154,7 @@ cd /content/ToolForge
 | 划分 | 数量 | 用途和限制 |
 | --- | ---: | --- |
 | `sft_train` | 2,000 | 固定的 xLAM 正样本池，供原模型 few-shot 评测和 SFT 构造训练样本 |
-| `preference_pool` | 1,000 | 预留，当前不参与训练和评测 |
+| `preference_pool` | 1,000 | 与 SFT 和正式测试分开，Step 5.1 默认用前 256 条做 Pass@k 采样分析 |
 | `validation` | 200 | 仅在每轮 SFT 结束时计算验证损失（`eval_loss`） |
 | `id_test` | 500 | 所有目标工具名在训练答案中出现过 |
 | `ood_test` | 500 | 所有目标工具名来自预留集合，训练提示和答案均未出现 |
