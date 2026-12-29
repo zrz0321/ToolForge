@@ -1,4 +1,4 @@
-"""Compare v2 and v3 zero-shot sampling on the reserved positive preference pool."""
+"""Compare LoRA adapters or sampling temperatures on the same zero-shot preference prompts."""
 
 import math
 from collections import Counter
@@ -7,7 +7,8 @@ from . import common
 from .engine import BatchEngine
 from .progress import Progress
 from .protocol import compact, prompt, response, score
-from .report import save_report
+from .report import passk_series, save_report
+from .reward import REWARD_VERSION, compute_score
 from .step4 import completed, read_rows
 
 
@@ -53,6 +54,23 @@ def paired_coverage(v2, v3):
             "v3_only": pairs[False, True], "neither": pairs[False, False]}
 
 
+def group_transitions(before, after, n):
+    """Distinguish newly solved prompts from previously reliable prompts that became unstable."""
+    states = ("all_wrong", "mixed", "all_correct")
+
+    def state(group):
+        if group["correct"] == 0:
+            return "all_wrong"
+        return "all_correct" if group["correct"] == n else "mixed"
+
+    counts = {src: dict.fromkeys(states, 0) for src in states}
+    for a, b in zip(before, after, strict=True):
+        if a["id"] != b["id"]:
+            raise ValueError("Different prompt IDs in temperature comparison")
+        counts[state(a)][state(b)] += 1
+    return counts
+
+
 def sample_groups(engine, adapter, rows, settings, path):
     n = settings["n"]
     batch_size = max(1, settings["batch_size"] // n)
@@ -71,16 +89,20 @@ def sample_groups(engine, adapter, rows, settings, path):
                 if len(outputs) != n:
                     raise ValueError(f"Expected {n} completions for {row['id']}, got {len(outputs)}")
                 samples = []
+                reference = response(row["calls"])
                 for result in outputs:
                     metrics = score(result.text, row)
                     metrics["length_limit"] = result.finish_reason == "length"
+                    reward = compute_score("preference_pool", result.text, reference)
+                    if reward != float(metrics["exact_match"]):
+                        raise ValueError(f"Reward and Exact Match disagree for {row['id']}")
                     samples.append({"seed": seed, "prediction": result.text, "tokens": result.tokens,
-                                    "finish_reason": result.finish_reason, "metrics": metrics})
+                                    "finish_reason": result.finish_reason, "metrics": metrics, "reward": reward})
                     seed += 1
                 correct = sum(s["metrics"]["exact_match"] for s in samples)
                 group = {
                     "id": row["id"], "query": row["query"], "tools": row["tools"],
-                    "reference": response(row["calls"]), "correct": correct,
+                    "reference": reference, "correct": correct,
                     "unique": len({s["prediction"] for s in samples}), "samples": samples,
                 }
                 stream.write(compact(group) + "\n")
@@ -123,37 +145,65 @@ def verify_stage(name):
     return path
 
 
-def load_v2(name, settings, run, rows):
+def load_previous(name, settings, opts, rows, *, compare_temperature=False):
     path = verify_stage(name)
     old = common.read_json(path / "summary.json")
-    if (old.get("task") != "passk" or old["sampling"] != settings or old["split"] != "preference_pool"
-            or old["models"]["v2"]["adapter_run"] != run or old["models"]["v2"]["stage"] != name):
-        raise ValueError("Previous v2 stage or sampling settings differ")
+    if old.get("task") != "passk" or old["split"] != "preference_pool":
+        raise ValueError(f"{name} is not a preference_pool Pass@k stage")
+    # A v3 comparison summary also contains v2 stats. Its samples file belongs only to v3.
+    matches = [key for key, stats in old["models"].items() if stats["stage"] == name]
+    if len(matches) != 1 or matches[0] not in ("v2", "v3"):
+        raise ValueError(f"Cannot identify the adapter sampled by {name}")
+    label = matches[0]
+    stats = old["models"][label]
+    if not compare_temperature and label != "v2":
+        raise ValueError("--reuse-v2 requires a v2 stage")
+    temperature = old["sampling"]["temperature"]
+    expected = dict(settings)
+    if compare_temperature:
+        if temperature == settings["temperature"]:
+            raise ValueError("Choose a --temperature different from the baseline")
+        expected["temperature"] = temperature
+    if old["sampling"] != expected or stats["adapter_run"] != opts[f"{label}_run"]:
+        raise ValueError(f"Previous {label} adapter or sampling settings differ")
     file = path / "samples.jsonl"
-    if common.digest(file) != old["models"]["v2"]["samples_sha256"]:
-        raise ValueError("Previous v2 samples differ from summary")
+    if common.digest(file) != stats["samples_sha256"]:
+        raise ValueError(f"Previous {label} samples differ from summary")
     groups = read_rows(file)
-    for group, row in zip(groups, rows, strict=True):
-        if (group["id"] != row["id"] or group["query"] != row["query"] or group["tools"] != row["tools"]
+    for i, (group, row) in enumerate(zip(groups, rows, strict=True)):
+        if (group["id"] != row["id"] or group["query"] != row["query"]
+                or compact(group["tools"]) != compact(row["tools"])
                 or group["reference"] != response(row["calls"])):
-            raise ValueError("Previous v2 prompts or references differ")
-    return old["models"]["v2"], groups
+            raise ValueError(f"Previous {label} prompts or references differ")
+        start = settings["seed"] + i * settings["n"]
+        if [s["seed"] for s in group["samples"]] != list(range(start, start + settings["n"])):
+            raise ValueError(f"Previous {label} draw seeds differ")
+    return label, temperature, stats, groups
 
 
 def show(summary):
     n = summary["sampling"]["n"]
-    models = summary["models"]
-    print(f"\n{'Exact match':<24} {'v2':>10} {'v3':>10} {'Delta (pp)':>12}")
+    models = passk_series(summary)
+    left, right = models
+    print(f"\n{'Exact match':<24} {left:>10} {right:>10} {'Delta (pp)':>12}")
     for key in [*(f"pass@{k}" for k in range(1, n + 1)), "pass_gain", "mixed_group_rate",
-                "all_correct_rate", "all_wrong_rate", "unique_response_rate", "length_limit"]:
-        before, after = (models[label][key] for label in ("v2", "v3"))
+                "all_correct_rate", "all_wrong_rate", "unique_response_rate",
+                "format_valid", "tool_sequence_match", "length_limit"]:
+        before, after = models[left][key], models[right][key]
         print(f"{key:<24} {before:>10.2%} {after:>10.2%} {100 * (after - before):>+12.2f}")
     for label, stats in models.items():
-        print(f"{label}  0..{n} correct: {stats['correct_histogram']}")
-    print(f"Pass@{n} paired coverage: {compact(summary['paired'])}", flush=True)
+        print(f"{label}  0..{n} correct: {stats['correct_histogram']}  "
+              f"identical all-wrong: {stats['identical_all_wrong_count']}")
+    if "transitions" in summary:
+        print(f"\n{left} → {right} (prompts)")
+        print(f"{'From / To':<16}{'all_wrong':>12}{'mixed':>12}{'all_correct':>12}")
+        for src, row in summary["transitions"].items():
+            print(f"{src:<16}{row['all_wrong']:>12}{row['mixed']:>12}{row['all_correct']:>12}")
+    else:
+        print(f"Pass@{n} paired coverage: {compact(summary['paired'])}", flush=True)
 
 
-def run_experiment(config, name, reuse_v2=None):
+def run_experiment(config, name, reuse_v2=None, temperature_baseline=None):
     opts = config["passk"]
     settings = sampling_settings(config)
     n, limit = settings["n"], settings["limit"]
@@ -163,16 +213,27 @@ def run_experiment(config, name, reuse_v2=None):
     rows = pool[:limit]
     if len({r["id"] for r in rows}) != limit or any(not r["calls"] for r in rows):
         raise ValueError("Expected distinct positive preference_pool records")
-    if opts["v2_run"] == opts["v3_run"]:
-        raise ValueError("Choose two different training runs for v2 and v3")
     summary = {"task": "passk", "split": "preference_pool", "sampling": settings, "models": {}}
-    v2 = None
-    if reuse_v2:
-        summary["models"]["v2"], v2 = load_v2(reuse_v2, settings, opts["v2_run"], rows)
-        print(f"Reusing {reuse_v2} from local runs or Drive", flush=True)
+    labels = ("v2", "v3")
+    previous = None
+    if temperature_baseline:
+        label, temp, stats, previous = load_previous(
+            temperature_baseline, settings, opts, rows, compare_temperature=True,
+        )
+        labels = (label,)
+        summary["temperature_baseline"] = {"temperature": temp, "stats": stats}
+        print(f"Reusing {temperature_baseline} at T={temp}. Sampling only {label} at T={settings['temperature']}.",
+              flush=True)
+    else:
+        if opts["v2_run"] == opts["v3_run"]:
+            raise ValueError("Choose two different training runs for v2 and v3")
+        if reuse_v2:
+            _, _, stats, previous = load_previous(reuse_v2, settings, opts, rows)
+            summary["models"]["v2"] = stats
+            labels = ("v3",)
+            print(f"Reusing {reuse_v2} from local runs or Drive", flush=True)
 
     adapters = {}
-    labels = ("v3",) if reuse_v2 else ("v2", "v3")
     for label in labels:
         common.check_new_run(f"{name}-{label}")
         adapter = verify_stage(opts[f"{label}_run"]) / "export"
@@ -188,18 +249,24 @@ def run_experiment(config, name, reuse_v2=None):
         source = opts[f"{label}_run"]
         stage = f"{name}-{label}"
         print(f"[{label}] {source} → {stage}", flush=True)
-        stage_config = {**config, "sampling_run": {"adapter_run": source, "split": "preference_pool",
-                                                  "shots": 0, "reuse_v2": reuse_v2}}
+        stage_config = {**config, "sampling_run": {
+            "adapter_run": source, "split": "preference_pool", "shots": 0,
+            "reuse_v2": reuse_v2, "temperature_baseline": temperature_baseline,
+        }}
         path = common.new_run(stage, stage_config)
         file = path / "samples.jsonl"
         groups = sample_groups(engine, adapter, rows, settings, file)
         stats = summarize(groups, n)
-        summary["models"][label] = {"adapter_run": source, "stage": stage, "samples_sha256": common.digest(file),
-                                    **stats}
-        if label == "v2":
-            v2 = groups
+        summary["models"][label] = {
+            "adapter_run": source, "stage": stage, "samples_sha256": common.digest(file),
+            "reward_version": REWARD_VERSION, **stats,
+        }
+        if temperature_baseline:
+            summary["transitions"] = group_transitions(previous, groups, n)
+        elif label == "v2":
+            previous = groups
         else:
-            summary["paired"] = paired_coverage(v2, groups)
+            summary["paired"] = paired_coverage(previous, groups)
         common.write_json(path / "summary.json", summary)
         print(f"  Pass@1 {stats['pass@1']:.2%}  Pass@{n} {stats[f'pass@{n}']:.2%}  "
               f"Mixed {stats['mixed_group_rate']:.2%}", flush=True)
@@ -217,20 +284,25 @@ def run_experiment(config, name, reuse_v2=None):
 
 def main():
     cli = common.parser(__doc__)
-    cli.add_argument("--name", required=True, help="New stage prefix. Saves PREFIX-v2 and PREFIX-v3.")
+    cli.add_argument("--name", required=True, help="New stage prefix. Saves PREFIX-v2 and/or PREFIX-v3.")
     cli.add_argument("--limit", type=int, help="Number of prompts from the frozen preference pool")
     cli.add_argument("--n", type=int, help="Independent draws per prompt, at least 2")
-    cli.add_argument("--temperature", type=float)
+    cli.add_argument("--temperature", type=float, help="Override the configured sampling temperature")
     cli.add_argument("--top-p", type=float)
     cli.add_argument("--seed", type=int, help="First sampling seed, independent of split selection")
-    cli.add_argument("--reuse-v2", help="Completed Pass@k v2 stage. Only sample v3.")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--reuse-v2", help="Completed Pass@k v2 stage. Only sample v3.")
+    mode.add_argument("--temperature-baseline", help="Saved Pass@k stage. Only sample its adapter at "
+                      "comparison_temperature (default 1.0) or --temperature.")
     args = cli.parse_args()
     try:
         config = common.load_config(args.config)
+        if args.temperature_baseline and args.temperature is None:
+            args.temperature = config["passk"].get("comparison_temperature", 1.0)
         for key in ("limit", "n", "temperature", "top_p", "seed"):
             if getattr(args, key) is not None:
                 config["passk"][key] = getattr(args, key)
-        run_experiment(config, args.name, args.reuse_v2)
+        run_experiment(config, args.name, args.reuse_v2, args.temperature_baseline)
     except (OSError, ValueError, KeyError) as error:
         cli.error(str(error))
 

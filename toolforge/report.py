@@ -94,23 +94,51 @@ def evaluation(summary):
     return result
 
 
+def passk_series(summary):
+    """Display baseline first, with temperature labels only for same-adapter comparisons."""
+    models = summary["models"]
+    if baseline := summary.get("temperature_baseline"):
+        current, = models.values()
+        return {f'T={float(baseline["temperature"])}': baseline["stats"],
+                f'T={float(summary["sampling"]["temperature"])}': current}
+    return {label: models[label] for label in ("v2", "v3") if label in models}
+
+
+def temperature_transitions(summary):
+    labels = {"all_wrong": "全错", "mixed": "有对有错", "all_correct": "全对"}
+    rows = []
+    for src, title in labels.items():
+        counts = summary["transitions"][src]
+        cells = "".join(f"<td>{int(counts[dst])}</td>" for dst in labels)
+        rows.append(f"<tr><th>{title}</th>{cells}</tr>")
+    left, right = passk_series(summary)
+    return (
+        f'<section><h2>同一道题的变化</h2><p>行表示 {left} 的结果，列表示 {right} 的结果。每格为题数。</p>'
+        f'<table><thead><tr><th>{left} → {right}</th><th>全错</th><th>有对有错</th><th>全对</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></section>'
+    )
+
+
 def passk_report(summary):
     settings = summary["sampling"]
     n, total = settings["n"], settings["limit"]
-    models = summary["models"]
-    labels = {"v2": BLUE, "v3": GREEN}
+    models = passk_series(summary)
+    labels = dict(zip(models, (BLUE, GREEN)))
+    left, right = next(iter(models)), next(reversed(models))
+    temperature = (f"{left} → {right}" if "temperature_baseline" in summary
+                   else f'温度 {settings["temperature"]:g}')
     legend = " ".join(
         f'<span class="legend" style="border-color:{labels[label]}">{label} · {escape(stats["adapter_run"])}</span>'
         for label, stats in models.items()
     )
     header = (f'<p>preference_pool · {total:,} 道工具调用题 × 每题 {n} 次 · 零样本 · '
-              f'温度 {settings["temperature"]:g} · top-p {settings["top_p"]:g} · 种子 {settings["seed"]}</p>')
+              f'{temperature} · top-p {settings["top_p"]:g} · 种子 {settings["seed"]}</p>')
 
     def compare(title, key):
         series = "".join(score_bar(stats[key], labels[label]) for label, stats in models.items())
         change = ""
-        if "v3" in models:
-            delta = models["v3"][key] - models["v2"][key]
+        if len(models) == 2:
+            delta = models[right][key] - models[left][key]
             change = f'<span class="change">{100 * delta:+.2f} pp</span>'
         return (f'<div class="score"><div>{title}</div>'
                 f'<div class="series">{series}</div>{change}</div>')
@@ -135,12 +163,14 @@ def passk_report(summary):
     if pair := summary.get("paired"):
         paired = (f'<p>两版都命中 {pair["both"]} 题 · 仅 v2 命中 {pair["v2_only"]} 题 · '
                   f'仅 v3 命中 {pair["v3_only"]} 题 · 两版均未命中 {pair["neither"]} 题</p>')
-    note = "右侧为 v3 相对 v2 的变化，pp 表示百分点。" if "v3" in models else ""
+    note = f"右侧为 {right} 相对 {left} 的变化，pp 表示百分点。" if len(models) == 2 else ""
+    transitions = temperature_transitions(summary) if "transitions" in summary else ""
     return (
         f'<section><h2>逐字符匹配 · 至少一次正确的概率</h2>{header}<p>{legend}{note}</p>'
         f'<div class="scores">{scores}</div><p>Pass@{n} − Pass@1　{gains}</p>{paired}'
         f'<p>按题平均所有 k 次采样组合的命中率。Pass@1 估计随机采样一次的准确率。'
         f'Pass@{n} 只要求有一次正确，实际使用时仍需从候选回答中选出正确答案。</p></section>'
+        f'{transitions}'
         f'<section><h2>每题答对次数分布</h2><table><thead><tr><th>答对次数</th>{columns}</tr></thead>'
         f'<tbody>{"".join(hist)}</tbody></table><p>全错且每次回答相同　{repeats}</p></section>'
         f'<section><h2>组内差异与生成质量</h2><p>{legend}</p><div class="scores">{detail}</div>'

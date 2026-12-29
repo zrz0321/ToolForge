@@ -29,6 +29,7 @@ passk:
   limit: 256  # Same prefix of the shuffled preference_pool for both adapters
   n: 8  # Independent draws per prompt. Report every k from 1 through n.
   temperature: 0.7
+  comparison_temperature: 1.0  # Only used with --temperature-baseline (override with --temperature)
   top_p: 0.95
   seed: 42  # Sampling only. The top-level seed is part of the frozen data split.
 sft:

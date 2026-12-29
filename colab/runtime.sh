@@ -19,6 +19,8 @@ Usage: ./colab/runtime.sh COMMAND [OPTIONS]
                            Evaluate on test sets (zero-shot by default) and save to Drive
   passk --name PREFIX [--limit N] [--reuse-v2 NAME]
                            Sample v2 and v3 on the preference pool and compare exact-match Pass@k
+  passk --name PREFIX --temperature-baseline STAGE [--temperature T]
+                           Re-sample only the baseline adapter and compare temperatures
   train --name NAME [--micro-batch-size N] [--train-data STAGE] [--resume-from NAME]
                            Use --train-data step4-all for full-dataset SFT from the base model
   report NAME              Render an offline HTML report for a saved stage

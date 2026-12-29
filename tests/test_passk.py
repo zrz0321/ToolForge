@@ -57,6 +57,7 @@ class PassKWorkflowTests(unittest.TestCase):
         self.output = stack.enter_context(redirect_stdout(io.StringIO()))
         self.progress = stack.enter_context(redirect_stderr(io.StringIO()))
         self.loads, self.requests = [], []
+        self.expected_temperature = 0.7
 
         def llm(**kwargs):
             self.loads.append(kwargs)
@@ -107,11 +108,13 @@ class PassKWorkflowTests(unittest.TestCase):
             return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[65, 0], finish_reason="stop")])]
         stage = Path(lora_request[2]).parent.name
         correct = {"warm": [4, 0, 2, 0, 0], "full": [0, 4, 3, 0, 4]}[stage]
+        if self.expected_temperature > 0.7:
+            correct = [2, 1, 4, 0, 0]
         results = []
         for item, param in zip(inputs, sampling, strict=True):
             self.requests.append((stage, lora_request[1], param.seed))
             self.assertEqual((param.temperature, param.top_p, param.max_tokens, param.stop_token_ids),
-                             (0.7, 0.95, 512, [0]))
+                             (self.expected_temperature, 0.95, 512, [0]))
             i, j = divmod(param.seed - 101, 4)
             row = self.rows[i]
             self.assertEqual(Tokenizer().decode(item["prompt_token_ids"]), prompt(row["query"], row["tools"]))
@@ -138,6 +141,8 @@ class PassKWorkflowTests(unittest.TestCase):
         self.assertIn("仅 v3 命中 2 题", (after / "report.html").read_text())
         summary = common.read_json(after / "summary.json")
         a, b = summary["models"]["v2"], summary["models"]["v3"]
+        self.assertEqual(a["reward_version"], "exact_match_v1")
+        self.assertEqual(b["reward_version"], "exact_match_v1")
         self.assertEqual(a, common.read_json(before / "summary.json")["models"]["v2"])
         self.assertEqual(a["correct_histogram"], [3, 0, 1, 0, 1])
         self.assertAlmostEqual(a["pass@1"], 6 / 20)
@@ -155,7 +160,89 @@ class PassKWorkflowTests(unittest.TestCase):
         self.assertEqual(group["tools"], self.rows[2]["tools"])
         self.assertEqual([r["seed"] for r in group["samples"]], [109, 110, 111, 112])
         self.assertEqual(group["samples"][0]["prediction"], group["reference"] + " ")
+        self.assertEqual([r["reward"] for r in group["samples"]], [0.0, 0.0, 1.0, 1.0])
         self.assertEqual(group["correct"], 2)
+
+    def test_temperature_reuses_legacy_drive_v2_and_compares_prompt_transitions(self):
+        passk.run_experiment(self.config, "base")
+        self.requests.clear()
+        # A pre-reward run on Drive has the same Exact Match metrics and seeds.
+        source = self.drive / "runs/base-v2"
+        file = source / "samples.jsonl"
+        old = common.read_json(source / "summary.json")
+        old["models"]["v2"].pop("reward_version")
+        groups = passk.read_rows(file)
+        for group in groups:
+            for sample in group["samples"]:
+                sample.pop("reward")
+        file.write_text("".join(compact(row) + "\n" for row in groups))
+        old["models"]["v2"]["samples_sha256"] = common.digest(file)
+        common.write_json(source / "summary.json", old)
+        (self.drive / "runs/full/export/adapter_model.safetensors").unlink()
+        self.expected_temperature = 1.0
+        argv = ["passk", "--name", "higher", "--temperature-baseline", "base-v2"]
+        with patch.object(common, "load_config", return_value=self.config), \
+                patch.object(common, "RUNS", self.runs / "restart"), patch.object(sys, "argv", argv):
+            passk.main()
+        self.assertEqual(self.requests, [("warm", 1, s) for s in range(101, 121)])
+        self.assertEqual(common.read_json(source / "summary.json"), old)
+        self.assertEqual(common.digest(file), old["models"]["v2"]["samples_sha256"])
+        self.assertFalse((self.drive / "runs/higher-v3").exists())
+        out = self.drive / "runs/higher-v2"
+        summary = common.read_json(out / "summary.json")
+        self.assertEqual(summary["sampling"], {**old["sampling"], "temperature": 1.0})
+        self.assertEqual(summary["temperature_baseline"]["stats"], old["models"]["v2"])
+        self.assertEqual(summary["transitions"], {
+            "all_wrong": dict(all_wrong=2, mixed=1, all_correct=0),
+            "mixed": dict(all_wrong=0, mixed=0, all_correct=1),
+            "all_correct": dict(all_wrong=0, mixed=1, all_correct=0),
+        })
+        report = (out / "report.html").read_text()
+        self.assertIn("T=0.7 → T=1.0", report)
+        self.assertIn("+20.00 pp", report)
+        self.assertNotIn("v3", report)
+        self.assertIn("T=1.0", self.output.getvalue())
+        self.assertTrue((out / "_SUCCESS").is_file())
+
+    def test_temperature_override_uses_v3_samples_from_combined_summary(self):
+        passk.run_experiment(self.config, "base")
+        self.requests.clear()
+        self.expected_temperature = 1.2
+        argv = ["passk", "--name", "higher", "--temperature-baseline", "base-v3", "--temperature", "1.2"]
+        with patch.object(common, "load_config", return_value=self.config), patch.object(sys, "argv", argv):
+            passk.main()
+        self.assertEqual(self.requests, [("full", 1, s) for s in range(101, 121)])
+        summary = common.read_json(self.drive / "runs/higher-v3/summary.json")
+        self.assertEqual(summary["temperature_baseline"]["stats"]["stage"], "base-v3")
+        self.assertEqual(summary["sampling"]["temperature"], 1.2)
+        self.assertEqual(summary["transitions"]["all_correct"]["all_wrong"], 1)
+
+    def test_temperature_rejects_noncomparable_runs_before_loading_gpu(self):
+        passk.run_experiment(self.config, "base")
+        self.loads.clear()
+        for overrides in ({}, {"temperature": 1.0, "top_p": 0.9}, {"temperature": 1.0, "limit": 4},
+                          {"temperature": 1.0, "seed": 102}, {"temperature": 1.0, "v2_run": "full"}):
+            with self.subTest(overrides=overrides), patch.dict(self.config["passk"], overrides), \
+                    self.assertRaises(ValueError):
+                passk.run_experiment(self.config, "invalid", temperature_baseline="base-v2")
+        self.config["passk"]["temperature"] = 1.0
+        with self.assertRaisesRegex(ValueError, "settings"):
+            passk.run_experiment(self.config, "invalid", reuse_v2="base-v2")
+        stage = common.RUNS / "base-v2"
+        for field in ("query", "seed"):
+            data = passk.read_rows(stage / "samples.jsonl")
+            if field == "query":
+                data[0]["query"] = "Other"
+            else:
+                data[0]["query"] = self.rows[0]["query"]
+                data[0]["samples"][0]["seed"] += 1
+            (stage / "samples.jsonl").write_text("".join(compact(row) + "\n" for row in data))
+            summary = common.read_json(stage / "summary.json")
+            summary["models"]["v2"]["samples_sha256"] = common.digest(stage / "samples.jsonl")
+            common.write_json(stage / "summary.json", summary)
+            with self.assertRaisesRegex(ValueError, "prompts|seeds"):
+                passk.run_experiment(self.config, "invalid", temperature_baseline="base-v2")
+        self.assertFalse(self.loads)
 
     def test_reuse_completed_stage_after_interruption(self):
         generate = self.generate
